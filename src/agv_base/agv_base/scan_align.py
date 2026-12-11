@@ -44,6 +44,7 @@ class ScanAlign(Node):
         self.n_map = 0
         self.n_nomap = 0
         self.n_notf = 0
+        self.tf_streak = 0
         self.n_short = 0
         self.omega = 0.0
         self.vx = 0.0
@@ -185,10 +186,29 @@ class ScanAlign(Node):
         try:
             tr = self.tf_buffer.lookup_transform('map', msg.header.frame_id,
                                                  rclpy.time.Time())
-        except Exception:
+        except Exception as e:
             self.n_notf += 1
             self.fail += 1
+            self.tf_streak += 1
+            # 连续失败 → TF 订阅可能失联，重建监听器自愈
+            if self.tf_streak >= 20:
+                self.get_logger().warn(
+                    'TF 连续失败 %d 次，重建 TF 监听器' % self.tf_streak)
+                try:
+                    old = getattr(self, 'tf_listener', None)
+                    if old is not None:
+                        old.__del__()
+                except Exception:
+                    pass
+                self.tf_buffer = tf2_ros.Buffer(cache_time=Duration(seconds=10))
+                self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
+                self.tf_streak = 0
+            else:
+                self.get_logger().warn('TF 查询失败(%d): %s'
+                                       % (self.tf_streak, str(e)[:80]),
+                                       throttle_duration_sec=5.0)
             return
+        self.tf_streak = 0
         tx = tr.transform.translation.x
         ty = tr.transform.translation.y
         q = tr.transform.rotation

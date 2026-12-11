@@ -44,6 +44,8 @@ class N10Lidar(Node):
         self.topic = str(p('topic', 'scan').value)
         # 雷达顺时针扫描，ROS 要求逆时针：-1 表示镜像（默认），1 表示不镜像
         self.angle_sign = int(p('angle_sign', -1).value)
+        # 雷达安装偏角（弧度）：补偿雷达零度方向与车体正前方的偏差
+        self.angle_offset = float(p('angle_offset', 0.0).value)
 
         self.pub = self.create_publisher(LaserScan, self.topic, 10)
         self.scans = deque(maxlen=3)
@@ -123,7 +125,7 @@ class N10Lidar(Node):
             rng = dist_mm / 1000.0
             if rng < self.range_min or rng > self.range_max:
                 continue
-            ang = (start + step * i) % 360.0
+            ang = (start + step * i + math.degrees(self.angle_offset)) % 360.0
             # 雷达顺时针，ROS 逆时针 → 角度取反（与厂商驱动 atan2(-y, x) 等价）
             if self.angle_sign < 0:
                 ang = (-ang) % 360.0

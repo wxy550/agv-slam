@@ -61,7 +61,7 @@ class ChassisNode(Node):
         d('max_angular', 1.6)         # rad/s
         d('left_gain', 1.0)           # 左右增益校准（抵消两侧机械差异）
         d('right_gain', 0.97)         # 右侧比左侧快 3.3%，实测校准
-        d('cmd_timeout', 0.5)         # s
+        d('cmd_timeout', 0.3)         # s
         d('ramp_step', 6.0)           # 每周期 speed 最大变化量
         d('publish_rate', 20.0)       # Hz
         d('turn_boost', 0.0)         # 转弯差速补偿 m/s：外轮 +2*boost，内轮不变
@@ -105,6 +105,7 @@ class ChassisNode(Node):
         # ---- 状态 ----
         self.low_voltage = False
         self.kick = [0, 0, 0, 0]
+        self.last_mode = 'stop'
         self.i2c_err = 0
         self.kick_scale = float(g('kick_scale').value)
         self.kick_cycles = int(g('kick_cycles').value)
@@ -226,6 +227,20 @@ class ChassisNode(Node):
         self.target[2] = self.signs[2] * unit_r   # M3 右前（右侧）
         self.target[3] = self.signs[3] * unit_r   # M4 右后（同右侧）
 
+        # ---- 模式切换保护 ----
+        # 原地转 ↔ 直线/后退 切换时，两侧轮子必须同时从 0 加速，
+        # 否则一侧先到目标、另一侧还在反向，会跑出弧线
+        if abs(wz) > 0.15 and abs(vx) < 0.02:
+            mode = 'spin'
+        elif abs(vx) >= 0.02:
+            mode = 'linear'
+        else:
+            mode = 'stop'
+        if mode != self.last_mode and (mode == 'linear' or self.last_mode == 'linear'):
+            self.current = [0.0, 0.0, 0.0, 0.0]
+            self.kick = [0, 0, 0, 0]
+        self.last_mode = mode
+
         self.get_logger().info(
             'RX cmd_vel vx=%.2f wz=%.2f → 目标 M1=%.1f M2=%.1f M3=%.1f M4=%.1f'
             % (vx, wz, self.target[0], self.target[1], self.target[2], self.target[3]),
@@ -237,8 +252,14 @@ class ChassisNode(Node):
             # 方向反转：直接跳到目标，并在接下来 3 个周期给 1.5x 冲击，
             # 帮助轮子冲破静摩擦（否则会卡 1~2 秒）
             if tgt * cur < 0 and abs(tgt) > 0.5:
-                self.current[i] = tgt
-                self.kick[i] = self.kick_cycles
+                if abs(cur) < 3.0:
+                    # 真正从静止起步：给冲击帮助冲破静摩擦
+                    self.current[i] = tgt
+                    self.kick[i] = self.kick_cycles
+                else:
+                    # 运行中反向（比如原地转→后退）：只走正常斜坡，
+                    # 否则单侧被放大 2.5 倍会导致跑偏
+                    self.current[i] = cur + math.copysign(self.ramp, tgt - cur)
                 continue
             if self.kick[i] > 0:
                 self.current[i] = tgt * self.kick_scale

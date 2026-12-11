@@ -246,7 +246,7 @@ class WebControl(Node):
         self.max_v = float(p('max_linear', 0.25).value)   # 最高档对应的线速度
         self.turn_rate = float(p('turn_rate', 0.8).value)  # 弧线转弯角速度
         self.spin_rate = float(p('spin_rate', 1.4).value)  # 原地转角速度
-        self.deadman = float(p('deadman_s', 1.5).value)    # 网页多久没指令就停
+        self.deadman = float(p('deadman_s', 0.6).value)    # 网页多久没指令就停
 
         # TF：拿到 map 坐标系下的车体位姿（只有客户端在看地图时才查询，开销很小）
         self.tf_buffer = Buffer()

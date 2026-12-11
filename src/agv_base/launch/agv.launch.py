@@ -60,6 +60,22 @@ def generate_launch_description():
             output='screen',
             parameters=[{'max_points': 120, 'iters': 5, 'max_corr': 0.30, 'max_rot': 0.30}],
         ),
+        # ---------- Foxglove 桥（与节点同进程组，避免跨服务 DDS 发现不全） ----------
+        Node(
+            package='foxglove_bridge',
+            executable='foxglove_bridge',
+            name='foxglove_bridge',
+            output='screen',
+            parameters=[{
+                'port': 8765,
+                'address': '0.0.0.0',
+                'topic_whitelist': ['^/(scan|scan_pre|map|map_metadata|tf|tf_static|odom|cmd_vel)$'],
+                'sysinfo': False,
+                'qos_overrides./map.subscription.durability': 'volatile',
+                'qos_overrides./map.subscription.reliability': 'reliable',
+                'qos_overrides./scan_pre.subscription.durability': 'volatile',
+            }],
+        ),
         # ---------- SLAM 建图 ----------
         Node(
             package='slam_toolbox',
