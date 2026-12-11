@@ -75,7 +75,7 @@ sudo apt install -y ros-humble-ros-base ros-humble-slam-toolbox \
 
 # 2. 克隆
 mkdir -p ~/agv_ws/src && cd ~/agv_ws/src
-git clone https://github.com/<your-name>/rk3566-agv-ros2.git
+git clone https://github.com/wxy550/agv-slam.git
 # 或者直接把 src/agv_base 拷到 ~/agv_ws/src/
 
 # 3. 编译
