@@ -1,0 +1,652 @@
+"""手柄式网页控制节点：浏览器 → /cmd_vel。
+
+HTTP 服务跑在后台线程，只修改共享状态；
+真正的 /cmd_vel 由 ROS 定时器（20 Hz）在主线程发布，避免跨线程调 rclpy。
+
+接口（与 WS63 那版保持一致）：
+    GET /drive?v=1&h=0        前进        v=±1 前后, h=±1 左右
+    GET /drive?v=1&h=-1       前进左转
+    GET /cmd?c=stop           停车
+    GET /cmd?c=spinleft       原地左转
+    GET /cmd?c=spinright      原地右转
+    GET /cmd?c=up / down      加速 / 减速
+    GET /status               JSON 状态
+"""
+
+import base64
+import json
+import os
+import numpy as np
+import subprocess
+import math
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
+
+import rclpy
+from rclpy.node import Node
+from rclpy.time import Time
+from rclpy.executors import ExternalShutdownException
+from geometry_msgs.msg import Twist
+from nav_msgs.msg import OccupancyGrid, Odometry
+from sensor_msgs.msg import LaserScan
+from tf2_ros import Buffer, TransformListener
+from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy, HistoryPolicy
+
+INDEX_HTML = r"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>AGV 手柄</title>
+<style>
+  :root { --bg:#0d1117; --panel:#161b22; --line:#30363d; --fg:#c9d1d9; --green:#3fb950; --dim:#8b949e; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  body { margin:0; background:var(--bg); color:var(--fg);
+         font-family:system-ui,-apple-system,"Noto Sans CJK SC",sans-serif;
+         display:flex; justify-content:center; padding:14px; }
+  .pad { width:min(560px,100%); display:grid; gap:10px; }
+  .speed { background:var(--panel); border:1px solid var(--line); border-radius:14px;
+           padding:16px 10px; text-align:center; }
+  .speed b { display:block; font-size:46px; line-height:1.1; color:var(--green);
+             font-variant-numeric:tabular-nums; }
+  .speed small { color:var(--dim); font-size:15px; letter-spacing:.5px; }
+  .row { display:grid; gap:10px; }
+  .row.two { grid-template-columns:1fr 1fr; }
+  button { background:var(--panel); color:var(--fg); border:1px solid var(--line);
+           border-radius:14px; padding:22px 8px; font-size:20px; font-weight:600;
+           user-select:none; touch-action:none; cursor:pointer; transition:.06s; }
+  button.on { background:#1f6feb; border-color:#1f6feb; color:#fff; transform:scale(.97); }
+  button.stop { background:#3d1418; border-color:#8b2c35; color:#ff7b72; font-size:22px; }
+  button.stop.on { background:#8b2c35; color:#fff; }
+  .muted { color:var(--dim); font-size:13px; text-align:center; line-height:1.5; }
+  button.mini { padding:4px 10px; font-size:12px; border-radius:8px; margin-left:6px; }
+</style>
+</head>
+<body>
+<div class="pad">
+  <div class="speed">
+    <b id="spd">0.0</b>
+    <small><span id="kmh">0.00</span> km/h · 档 <span id="lv">8</span> · <span id="volt">--</span> V</small>
+  </div>
+
+
+  <div class="row two">
+    <button id="fwd"   data-k="dir" data-v="1">▲ 前进</button>
+    <button id="left"  data-k="turn" data-v="-1">◀ 左</button>
+  </div>
+  <div class="row two">
+    <button id="back"  data-k="dir" data-v="-1">▼ 后退</button>
+    <button id="right" data-k="turn" data-v="1">右 ▶</button>
+  </div>
+  <div class="row two">
+    <button id="spinl">⟲ 原地左转</button>
+    <button id="spinr">原地右转 ⟳</button>
+  </div>
+  <div class="row two">
+    <button class="stop" id="stop">■ 停 车</button>
+    <button id="fast" style="font-size:18px">+ 加速 / − 减速</button>
+  </div>
+  <div class="muted">
+    <button class="mini" id="reset">重新建图</button>
+  </div>
+  <div class="muted">可同时按「前进 + 左/右」走弧线；松开即停</div>
+</div>
+
+<script>
+// dir: 1 前进 / -1 后退 / 0 停        turn: -1 左 / 1 右 / 0 直行
+const held = new Map();      // pointerId -> {k, v}
+const keys = new Set();      // 键盘按下的键
+const keyState = { dir: 0, turn: 0 };
+const st = { dir: 0, turn: 0 };
+let keep = null, level = 8;
+
+const KEYMAP = {
+  'arrowup':    ['dir', 1], 'w': ['dir', 1],
+  'arrowdown':  ['dir', -1], 's': ['dir', -1],
+  'arrowleft':  ['turn', -1], 'a': ['turn', -1],
+  'arrowright': ['turn', 1], 'd': ['turn', 1],
+};
+
+function send(url) { fetch(url).catch(() => {}); }
+
+// 合并「触摸按住」和「键盘按住」两种输入源
+function merged() {
+  let d = 0, t = 0;
+  for (const r of held.values()) { if (r.k === 'dir') d = r.v; else t = r.v; }
+  if (keyState.dir)  d = keyState.dir;
+  if (keyState.turn) t = keyState.turn;
+  st.dir = d; st.turn = t;
+
+  if (!d && !t) { send('/cmd?c=stop'); stopKeep(); return; }
+  send(`/drive?v=${d}&h=${t}`);
+  startKeep();
+}
+
+function startKeep() {
+  if (keep) return;
+  keep = setInterval(() => { if (st.dir || st.turn) send(`/drive?v=${st.dir}&h=${st.turn}`); }, 400);
+}
+function stopKeep() { if (keep) { clearInterval(keep); keep = null; } }
+
+// ---------- 触摸/鼠标 ----------
+document.querySelectorAll('button[data-k]').forEach(btn => {
+  const k = btn.dataset.k, v = parseInt(btn.dataset.v, 10);
+  btn.addEventListener('pointerdown', e => {
+    e.preventDefault();
+    try { btn.setPointerCapture(e.pointerId); } catch (x) {}
+    held.set(e.pointerId, { k, v, el: btn });
+    btn.classList.add('on');
+    merged();
+  });
+  const up = e => {
+    if (!held.has(e.pointerId)) return;
+    held.delete(e.pointerId);
+    btn.classList.remove('on');
+    merged();
+  };
+  btn.addEventListener('pointerup', up);
+  btn.addEventListener('pointercancel', up);
+});
+
+// ---------- 原地转（按住） ----------
+function spin(btn, dir) {
+  btn.addEventListener('pointerdown', e => {
+    e.preventDefault();
+    btn.classList.add('on');
+    st.dir = st.turn = 0; held.clear();
+    send('/cmd?c=' + (dir > 0 ? 'spinleft' : 'spinright'));
+    stopKeep();
+  });
+  const up = () => { btn.classList.remove('on'); send('/cmd?c=stop'); };
+  btn.addEventListener('pointerup', up);
+  btn.addEventListener('pointercancel', up);
+}
+spin(document.getElementById('spinl'), 1);
+spin(document.getElementById('spinr'), -1);
+
+// ---------- 停车 ----------
+document.getElementById('stop').addEventListener('pointerdown', e => {
+  e.preventDefault();
+  releaseAll();
+});
+
+function releaseAll() {
+  held.clear(); keys.clear(); keyState.dir = keyState.turn = 0;
+  st.dir = st.turn = 0;
+  document.querySelectorAll('button.on').forEach(b => b.classList.remove('on'));
+  stopKeep();
+  send('/cmd?c=stop');
+}
+
+// ---------- 键盘 ----------
+window.addEventListener('keydown', e => {
+  const m = KEYMAP[e.key.toLowerCase()];
+  if (!m) return;
+  e.preventDefault();
+  if (keys.has(e.key)) return;
+  keys.add(e.key);
+  keyState[m[0]] = m[1];
+  merged();
+});
+window.addEventListener('keyup', e => {
+  const m = KEYMAP[e.key.toLowerCase()];
+  if (!m) return;
+  keys.delete(e.key);
+  const still = [...keys].some(k => KEYMAP[k.toLowerCase()][0] === m[0]);
+  if (!still) keyState[m[0]] = 0;
+  merged();
+});
+
+// ---------- 加速/减速 ----------
+document.getElementById('fast').addEventListener('pointerdown', e => {
+  e.preventDefault();
+  const toUp = level < 20;
+  level = toUp ? Math.min(20, level + 1) : 3;   // 到顶后回到最低档
+  send('/cmd?c=' + (toUp ? 'up' : 'down'));
+});
+
+// ---------- 安全：失焦即停 ----------
+document.addEventListener('visibilitychange', () => { if (document.hidden) releaseAll(); });
+window.addEventListener('blur', releaseAll);
+
+document.getElementById('reset').addEventListener('pointerdown', async e => {
+  e.preventDefault();
+  if (!confirm('清空当前地图并重新开始建图？')) return;
+  const r = await fetch('/reset-slam').then(x => x.json()).catch(() => ({ ok: false }));
+  alert(r.ok ? '已重置建图服务' : ('重置失败: ' + (r.msg || '')));
+});
+
+// ---------- 状态轮询 ----------
+async function poll() {
+  try {
+    const r = await fetch('/status'); const s = await r.json();
+    document.getElementById('spd').textContent = (s.spd / 10).toFixed(1);
+    document.getElementById('kmh').textContent = (s.spd / 1000 * 3.6).toFixed(2);
+    document.getElementById('lv').textContent = s.speed;
+    document.getElementById('volt').textContent = s.volt ? (s.volt / 1000).toFixed(2) : '--';
+    level = s.speed;
+  } catch (e) {}
+  setTimeout(poll, 300);
+}
+poll();
+</script>
+</body>
+</html>"""
+
+
+class WebControl(Node):
+
+    def __init__(self):
+        super().__init__('web_control')
+
+        p = self.declare_parameter
+        self.port = int(p('port', 8080).value)
+        self.max_v = float(p('max_linear', 0.25).value)   # 最高档对应的线速度
+        self.turn_rate = float(p('turn_rate', 0.8).value)  # 弧线转弯角速度
+        self.spin_rate = float(p('spin_rate', 1.4).value)  # 原地转角速度
+        self.deadman = float(p('deadman_s', 1.5).value)    # 网页多久没指令就停
+
+        # TF：拿到 map 坐标系下的车体位姿（只有客户端在看地图时才查询，开销很小）
+        self.tf_buffer = Buffer()
+        self.tf_listener = TransformListener(self.tf_buffer, self)
+
+        self.lock = threading.Lock()
+        self.state = {'v': 0, 'h': 0, 'pivot': 0, 'speed': 8, 'last': 0.0}
+        self.spd_mm = 0.0
+        self.volt = 0
+        self.cmd_x = 0.0
+        self.cmd_z = 0.0
+
+        # 电池电压：直接读驱动板（0x34, 寄存器 0x00），失败不影响控制
+        self.bus = None
+        try:
+            from smbus2 import SMBus
+            self.bus = SMBus(1)
+        except Exception as e:
+            self.get_logger().warn('电压读取不可用: %s' % e)
+
+        self.icp_on = bool(p('icp', True).value)
+        self.icp_points = int(p('icp_points', 100).value)
+        self._icp_ref = None
+        self._map_key = None
+        self._map_pts = None
+        self._map_pts_key = None
+        self._scan_built_t = 0.0
+        # 预计算每个 bin 的 cos/sin（720 个），避免每帧重复算三角函数
+        self._pre_cos = [math.cos(-math.pi + i * 2 * math.pi / 720) for i in range(720)]
+        self._pre_sin = [math.sin(-math.pi + i * 2 * math.pi / 720) for i in range(720)]
+        self._omega = 0.0
+        self._last_yaw = None
+        self._last_yaw_t = None
+        # 页面不再显示地图，服务端不订阅 /map 和 /scan（省 CPU）
+
+        self.pub = self.create_publisher(Twist, 'cmd_vel', 10)
+        self.create_subscription(Odometry, 'odom', self.on_odom, 20)
+        self.create_timer(0.05, self.on_timer)     # 20 Hz 持续下发
+        self.create_timer(1.0, self.on_volt)
+
+        self.httpd = None
+        threading.Thread(target=self._serve, daemon=True).start()
+        self.get_logger().info('网页控制已启动: http://<板子IP>:%d/' % self.port)
+
+    # ---------- ROS ----------
+    def on_volt(self):
+        if self.bus is None:
+            return
+        try:
+            d = self.bus.read_i2c_block_data(0x34, 0x00, 2)
+            self.volt = d[0] | (d[1] << 8)
+        except Exception:
+            pass
+
+    def on_map(self, msg: OccupancyGrid):
+        self.map_msg = msg
+
+    def on_scan(self, msg: LaserScan):
+        self.scan_msg = msg
+        # 没有客户端在看就跳过 JSON 组装（省 CPU）
+        if time.time() - self.scan_req_t > 5.0:
+            return
+        now_t = time.time()
+        if now_t - self._scan_built_t < 0.3:
+            return          # 页面 2 Hz 轮询，不需要每帧都重建
+        self._scan_built_t = now_t
+        stamp_sec = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        # 用 TF 把激光点从 laser 坐标系变换到 map 坐标系
+        # （TF 里已经包含编码器+陀螺仪融合和 slam 的扫描匹配修正）
+        try:
+            tr = self.tf_buffer.lookup_transform('map', msg.header.frame_id, rclpy.time.Time.from_msg(msg.header.stamp))
+            tx = tr.transform.translation.x
+            ty = tr.transform.translation.y
+            q = tr.transform.rotation
+            th = math.atan2(2 * (q.w * q.z + q.x * q.y),
+                            1 - 2 * (q.y * q.y + q.z * q.z))
+            ct, st_ = math.cos(th), math.sin(th)
+            have_tf = True
+        except Exception:
+            tx = ty = th = 0.0
+            have_tf = False
+
+        # 估计角速度（用于逐点去畸变）：相邻两帧 yaw 的变化
+        if have_tf:
+            if self._last_yaw is not None and self._last_yaw_t is not None:
+                dt = (stamp_sec - self._last_yaw_t)
+                if 1e-3 < dt < 0.5:
+                    dyaw = math.atan2(math.sin(th - self._last_yaw),
+                                      math.cos(th - self._last_yaw))
+                    self._omega = 0.7 * self._omega + 0.3 * (dyaw / dt)
+            self._last_yaw, self._last_yaw_t = th, stamp_sec
+        omega = self._omega
+        dt_bin = msg.time_increment if msg.time_increment > 0 else 0.0
+        n_pts = len(msg.ranges)
+
+        n_bins = len(msg.ranges)
+        tbl = n_bins == 720
+        pts = []
+        for i, v in enumerate(msg.ranges):
+            if math.isfinite(v) and 0.05 < v < 15.0:
+                if tbl:
+                    x = v * self._pre_cos[i]
+                    y = v * self._pre_sin[i]
+                else:
+                    a = msg.angle_min + i * msg.angle_increment
+                    x = v * math.cos(a)
+                    y = v * math.sin(a)
+                if hasattr(self, '_omega') and dt_bin > 0 and abs(omega) > 0.05:
+                    # 该点采集时刻相对帧中点的时间差 → 反向旋转补偿
+                    da = -omega * ((i - n_pts / 2.0) * dt_bin)
+                    ca, sa = math.cos(da), math.sin(da)
+                    x, y = ca * x - sa * y, sa * x + ca * y
+                if have_tf:
+                    X = tx + ct * x - st_ * y
+                    Y = ty + st_ * x + ct * y
+                else:
+                    X, Y = x, y
+                pts.append((round(X, 2), round(Y, 2)))
+        # ---- 帧间匹配：用共同观测到的点估计残差并补偿 ----
+        corr = [0.0, 0.0, 0.0]
+        if self.icp_on and len(pts) > 40:
+            arr = np.asarray(pts, dtype=np.float64)
+            # 抽稀，控制 CPU
+            step = max(1, len(arr) // self.icp_points)
+            sub = arr[::step]
+            ref = self._map_points()
+            if ref is not None and len(ref) >= 12:
+                dx, dy, dth = self._icp(ref[::max(1, len(ref)//self.icp_points)], sub)
+                # 合理性检查，避免误匹配把图带飞
+                if abs(dx) < 0.25 and abs(dy) < 0.25 and abs(dth) < 0.25:
+                    c, s_ = math.cos(dth), math.sin(dth)
+                    pts = [(round(c * x - s_ * y + dx, 2),
+                            round(s_ * x + c * y + dy, 2)) for x, y in pts]
+                    corr = [round(dx, 3), round(dy, 3), round(dth, 4)]
+
+
+        self.scan_json = json.dumps(
+            {'ready': True, 'map_frame': have_tf, 'corr': corr, 'pts': pts}).encode()
+
+    # ---------------- 帧间扫描匹配（ICP） ----------------
+    @staticmethod
+    def _nn_pairs(A, B, max_d=0.12):
+        """向量化最近邻：对 B 每点在 A 中找最近点，返回配对索引。"""
+        if len(A) == 0 or len(B) == 0:
+            return np.array([], dtype=int), np.array([], dtype=int)
+        # 分块，避免内存爆炸
+        ia, ib = [], []
+        for s0 in range(0, len(B), 64):
+            blk = B[s0:s0 + 64]
+            D = ((blk[:, None, :] - A[None, :, :]) ** 2).sum(axis=2)
+            idx = D.argmin(axis=1)
+            dmin = D[np.arange(len(blk)), idx]
+            m = dmin < max_d * max_d
+            ia.extend(idx[m].tolist())
+            ib.extend((np.arange(len(blk))[m] + s0).tolist())
+        return np.array(ia, dtype=int), np.array(ib, dtype=int)
+
+    def _icp(self, ref, cur, iters=4):
+        """点到点 ICP（向量化），返回 (dx, dy, dth)。"""
+        if len(ref) < 15 or len(cur) < 15:
+            return 0.0, 0.0, 0.0
+        R = np.eye(2); t = np.zeros(2)
+        for _ in range(iters):
+            moved = cur @ R.T + t
+            ia, ib = self._nn_pairs(ref, moved)
+            if len(ia) < 12:
+                break
+            A, B = ref[ia], moved[ib]
+            ca, cb = A.mean(0), B.mean(0)
+            H = (B - cb).T @ (A - ca)
+            U, _, Vt = np.linalg.svd(H)
+            Rk = Vt.T @ U.T
+            if np.linalg.det(Rk) < 0:
+                Vt[-1] *= -1
+                Rk = Vt.T @ U.T
+            tk = ca - Rk @ cb
+            R = Rk @ R
+            t = Rk @ t + tk
+        dth = math.atan2(R[1, 0], R[0, 0])
+        return float(t[0]), float(t[1]), dth
+
+    def _map_points(self):
+        """把地图里的障碍格中心转成世界坐标点集（缓存）。"""
+        m = self.map_msg
+        if m is None:
+            return None
+        key = (m.header.stamp.sec, m.header.stamp.nanosec)
+        if key == self._map_pts_key and self._map_pts is not None:
+            return self._map_pts
+        res, ox, oy = m.info.resolution, m.info.origin.position.x, m.info.origin.position.y
+        W, H = m.info.width, m.info.height
+        pts = []
+        data = m.data
+        for y in range(H):
+            base = y * W
+            for x in range(W):
+                if data[base + x] > 50:
+                    pts.append((ox + (x + 0.5) * res, oy + (y + 0.5) * res))
+        self._map_pts_key = key
+        self._map_pts = np.asarray(pts, dtype=np.float64) if pts else None
+        return self._map_pts
+
+    def _robot_pose(self):
+        """优先用 TF map→base_link（地图坐标系），拿不到再退回 /odom"""
+        try:
+            tr = self.tf_buffer.lookup_transform('map', 'base_link', rclpy.time.Time())
+            t = tr.transform.translation
+            q = tr.transform.rotation
+            th = math.atan2(2 * (q.w * q.z + q.x * q.y),
+                            1 - 2 * (q.y * q.y + q.z * q.z))
+            return t.x, t.y, th
+        except Exception:
+            return getattr(self, 'x', 0.0), getattr(self, 'y', 0.0), getattr(self, 'th', 0.0)
+
+    def update_map_json(self):
+        if time.time() - self.map_req_t > 5.0:
+            return          # 没人看地图，不生成
+        m = self.map_msg
+        if m is None:
+            self.map_json = b'{"ready":false}'
+            return
+        # 地图没变就不重新编码（base64 整张图很费 CPU）
+        stamp_key = (m.header.stamp.sec, m.header.stamp.nanosec,
+                     m.info.width, m.info.height)
+        if stamp_key == self._map_key and self.map_json != b'{"ready":false}':
+            return
+        self._map_key = stamp_key
+        x, y, th = self._robot_pose()
+        try:
+            grid = base64.b64encode(bytes((v & 0xFF) for v in m.data)).decode()
+        except Exception:
+            return
+        self.map_json = json.dumps({
+            'ready': True,
+            'w': m.info.width, 'h': m.info.height,
+            'res': m.info.resolution,
+            'ox': m.info.origin.position.x, 'oy': m.info.origin.position.y,
+            'robot': [round(x, 3), round(y, 3), round(th, 3)],
+            'grid': grid,
+        }).encode()
+
+    def on_odom(self, msg: Odometry):
+        self.spd_mm = msg.twist.twist.linear.x * 1000.0
+        p = msg.pose.pose.position
+        q = msg.pose.pose.orientation
+        self.x, self.y = p.x, p.y
+        self.th = math.atan2(2 * (q.w * q.z + q.x * q.y),
+                             1 - 2 * (q.y * q.y + q.z * q.z))
+
+    def build_cmd(self, v, h, pivot, level):
+        speed_ms = self.max_v * level / 20.0
+        cmd = Twist()
+        if pivot > 0:
+            cmd.angular.z = self.spin_rate
+        elif pivot < 0:
+            cmd.angular.z = -self.spin_rate
+        else:
+            cmd.linear.x = speed_ms * v
+            # h=+1 表示右转，ROS 里右转是负角速度（顺时针），所以取负号；
+            # 倒车时左右要反过来（和汽车倒车打方向一致），乘上行驶方向符号
+            dir_sign = 1.0 if v >= 0 else -1.0
+            cmd.angular.z = -self.turn_rate * h * dir_sign
+        return cmd
+
+    def publish_now(self):
+        """收到指令立刻下发一次（不等定时器），定时器继续负责保活。"""
+        with self.lock:
+            st = dict(self.state)
+        now = time.time()
+        v, h, pivot = st['v'], st['h'], st['pivot']
+        if now - st['last'] > self.deadman:
+            v = h = pivot = 0
+        cmd = self.build_cmd(v, h, pivot, st['speed'])
+        self.cmd_x, self.cmd_z = cmd.linear.x, cmd.angular.z
+        self.pub.publish(cmd)
+
+    def on_timer(self):
+        with self.lock:
+            st = dict(self.state)
+        now = time.time()
+        v, h, pivot = st['v'], st['h'], st['pivot']
+        level = st['speed']
+
+        # 网页失联 → 停车
+        if now - st['last'] > self.deadman:
+            v = h = pivot = 0
+
+        cmd = self.build_cmd(v, h, pivot, level)
+        self.cmd_x, self.cmd_z = cmd.linear.x, cmd.angular.z
+        self.pub.publish(cmd)
+        # 同时写文件：DDS 不稳时底盘可以直接读这个（后备通道）
+        try:
+            tmp = '/tmp/agv_cmd.json.tmp'
+            with open(tmp, 'w') as f:
+                json.dump({'x': cmd.linear.x, 'z': cmd.angular.z, 't': time.time()}, f)
+            os.replace(tmp, '/tmp/agv_cmd.json')
+        except Exception:
+            pass
+
+    # ---------- HTTP ----------
+    def _serve(self):
+        node = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _json(self, obj):
+                b = json.dumps(obj).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+
+            def do_GET(self):
+                u = urlparse(self.path)
+                q = parse_qs(u.query)
+                with node.lock:
+                    st = node.state
+
+                if u.path == '/':
+                    b = INDEX_HTML.encode()
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'text/html; charset=utf-8')
+                    self.send_header('Content-Length', str(len(b)))
+                    self.end_headers()
+                    self.wfile.write(b)
+                    return
+
+                if u.path == '/reset-slam':
+                    try:
+                        # 现在所有节点都在 agv-base 一个服务里 → 重启它即重置地图
+                        # 延迟 1 秒执行，先把 HTTP 响应返回给页面
+                        subprocess.Popen(
+                            ['/bin/sh', '-c',
+                             'sleep 1; /usr/bin/sudo -n /usr/bin/systemctl restart agv-base'],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        ok, msg = True, ''
+                    except Exception as e:
+                        ok, msg = False, str(e)
+                    self._json({'ok': ok, 'msg': msg})
+                    return
+
+                if u.path == '/status':
+                    self._json({
+                        'v': st['v'], 'h': st['h'], 'pivot': st['pivot'],
+                        'speed': st['speed'],
+                        'spd': int(node.spd_mm),
+                        'volt': node.volt,
+                        'cmd_x': round(node.cmd_x, 3),
+                        'cmd_z': round(node.cmd_z, 3),
+                        'link': 'OK',
+                    })
+                    return
+
+                if u.path == '/drive':
+                    with node.lock:
+                        st['v'] = int(q.get('v', ['0'])[0])
+                        st['h'] = int(q.get('h', ['0'])[0])
+                        st['pivot'] = 0
+                        st['last'] = time.time()
+                    self._json({'ok': 1})
+                    return
+
+                if u.path == '/cmd':
+                    c = q.get('c', [''])[0]
+                    with node.lock:
+                        if c == 'stop':
+                            st['v'] = st['h'] = st['pivot'] = 0
+                        elif c == 'spinleft':
+                            st['v'] = st['h'] = 0; st['pivot'] = 1
+                        elif c == 'spinright':
+                            st['v'] = st['h'] = 0; st['pivot'] = -1
+                        elif c == 'up':
+                            st['speed'] = min(20, st['speed'] + 1)
+                        elif c == 'down':
+                            st['speed'] = max(3, st['speed'] - 1)
+                        st['last'] = time.time()
+                    self._json({'ok': 1, 'speed': st['speed']})
+                    return
+
+                self.send_error(404)
+
+        self.httpd = ThreadingHTTPServer(('0.0.0.0', self.port), Handler)
+        self.httpd.serve_forever()
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = WebControl()
+    try:
+        rclpy.spin(node)
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
+    finally:
+        if rclpy.ok():
+            node.destroy_node()
+            rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()
