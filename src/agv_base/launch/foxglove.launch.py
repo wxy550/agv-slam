@@ -15,7 +15,7 @@ def generate_launch_description():
                 'port': 8765,
                 'address': '0.0.0.0',
                 'topic_whitelist': [
-                    '^/(scan|scan_pre|map|map_metadata|tf|tf_static|odom|cmd_vel)$'
+                    '^/(map|map_metadata|scan|tf|tf_static)$'
                 ],
                 'sysinfo': False,
                 'send_buffer_limit': 20000000,

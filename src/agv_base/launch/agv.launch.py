@@ -50,7 +50,8 @@ def generate_launch_description():
             executable='n10_lidar',
             name='n10_lidar',
             output='screen',
-            parameters=[{'port': '/dev/wheeltec_lidar', 'frame_id': 'base_link'}],
+            parameters=[{'port': '/dev/wheeltec_lidar', 'frame_id': 'base_link',
+                          'topic': '/scan_raw'}],
         ),
         # ---------- 扫描预处理 + 建图前配准 ----------
         Node(
@@ -58,23 +59,8 @@ def generate_launch_description():
             executable='scan_align',
             name='scan_align',
             output='screen',
-            parameters=[{'max_points': 120, 'iters': 5, 'max_corr': 0.30, 'max_rot': 0.30}],
-        ),
-        # ---------- Foxglove 桥（与节点同进程组，避免跨服务 DDS 发现不全） ----------
-        Node(
-            package='foxglove_bridge',
-            executable='foxglove_bridge',
-            name='foxglove_bridge',
-            output='screen',
-            parameters=[{
-                'port': 8765,
-                'address': '0.0.0.0',
-                'topic_whitelist': ['^/(scan|scan_pre|map|map_metadata|tf|tf_static|odom|cmd_vel)$'],
-                'sysinfo': False,
-                'qos_overrides./map.subscription.durability': 'volatile',
-                'qos_overrides./map.subscription.reliability': 'reliable',
-                'qos_overrides./scan_pre.subscription.durability': 'volatile',
-            }],
+            parameters=[{'max_points': 120, 'iters': 7, 'max_corr': 0.30, 'max_rot': 0.30,
+                          'use_icp': True}],
         ),
         # ---------- SLAM 建图 ----------
         Node(

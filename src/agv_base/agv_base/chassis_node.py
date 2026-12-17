@@ -61,7 +61,7 @@ class ChassisNode(Node):
         d('max_angular', 1.6)         # rad/s
         d('left_gain', 1.0)           # 左右增益校准（抵消两侧机械差异）
         d('right_gain', 0.97)         # 右侧比左侧快 3.3%，实测校准
-        d('cmd_timeout', 0.3)         # s
+        d('cmd_timeout', 0.5)         # s
         d('ramp_step', 6.0)           # 每周期 speed 最大变化量
         d('publish_rate', 20.0)       # Hz
         d('turn_boost', 0.0)         # 转弯差速补偿 m/s：外轮 +2*boost，内轮不变
@@ -70,6 +70,8 @@ class ChassisNode(Node):
         d('use_imu', True)           # 用陀螺仪融合航向
         d('imu_weight', 0.985)       # 互补滤波系数（越大越信陀螺仪）
         d('imu_timeout', 0.3)        # IMU 数据超过该时间判为失效（秒）
+        d('straight_kp', 1.0)        # 直线航向保持：角速度增益（0=关闭）
+        d('straight_kth', 6.0)       # 直线航向保持：角度误差增益（1/rad）
 
         g = self.get_parameter
         self.r = float(g('wheel_radius').value)
@@ -94,30 +96,42 @@ class ChassisNode(Node):
         self.timeout = float(g('cmd_timeout').value)
         self.ramp = float(g('ramp_step').value)
         rate = float(g('publish_rate').value)
+        self.rate_hz = max(1.0, rate)
 
         self.m_per_tick = 2.0 * math.pi * self.r / self.tpr
 
         # ---- 驱动板初始化（带重试）----
         self.emm = None
         self._init_emm()
-        self._init_imu()
 
         # ---- 状态 ----
         self.low_voltage = False
         self.kick = [0, 0, 0, 0]
         self.last_mode = 'stop'
+        self.cmd_vx = 0.0
+        self.cmd_wz = 0.0
+        self.base_units = (0.0, 0.0)
+        self.hold_active = False
+        self.straight_th = 0.0
+        self.trim_i = 0.0
+        self.trim_acc = 0.0
+        self.settle_until = 0.0
         self.i2c_err = 0
         self.kick_scale = float(g('kick_scale').value)
         self.kick_cycles = int(g('kick_cycles').value)
         self.use_imu = bool(g('use_imu').value)
         self.imu_w = float(g('imu_weight').value)
         self.imu_timeout = float(g('imu_timeout').value)
+        self.straight_kp = float(g('straight_kp').value)
+        self.straight_kth = float(g('straight_kth').value)
+        self.get_logger().info('直行保持参数: kp=%.2f kth=%.2f' % (self.straight_kp, self.straight_kth))
         self.imu_wz = 0.0
         self.imu = None
         self.gyro_bias = (0.0, 0.0, 0.0)
         self.imu_ok_t = 0.0
         self._imu_stop = threading.Event()
         self.gyro_scale = 131.0
+        self._init_imu()
         self.tick = 0
         self.target = [0.0, 0.0, 0.0, 0.0]   # 目标 speed（M1~M4，含符号）
         self.current = [0.0, 0.0, 0.0, 0.0]  # 实际下发
@@ -163,10 +177,16 @@ class ChassisNode(Node):
                     _, _, _, _, _, gz = self.imu.read_all()
                     self.imu_wz = (gz - self.gyro_bias[2]) / self.gyro_scale * d2r
                     self.imu_ok_t = time.time()
-                except Exception:
-                    pass
+                except Exception as e:
+                    if not getattr(self, '_imu_err_logged', False):
+                        self._imu_err_logged = True
+                        try:
+                            self.get_logger().warn('IMU 读取异常: %s' % e)
+                        except Exception:
+                            pass
                 time.sleep(0.03)
 
+        self.get_logger().info('IMU对象: %s' % (self.imu is not None))
         self._imu_stop = threading.Event()
         threading.Thread(target=_imu_loop, daemon=True).start()
 
@@ -228,8 +248,7 @@ class ChassisNode(Node):
         self.target[3] = self.signs[3] * unit_r   # M4 右后（同右侧）
 
         # ---- 模式切换保护 ----
-        # 原地转 ↔ 直线/后退 切换时，两侧轮子必须同时从 0 加速，
-        # 否则一侧先到目标、另一侧还在反向，会跑出弧线
+        # 原地转 ↔ 直线/后退 切换时两侧同时从 0 加速，否则一侧先到目标会跑出弧线
         if abs(wz) > 0.15 and abs(vx) < 0.02:
             mode = 'spin'
         elif abs(vx) >= 0.02:
@@ -239,7 +258,15 @@ class ChassisNode(Node):
         if mode != self.last_mode and (mode == 'linear' or self.last_mode == 'linear'):
             self.current = [0.0, 0.0, 0.0, 0.0]
             self.kick = [0, 0, 0, 0]
+            self.trim_i = 0.0
+            self.trim_acc = 0.0
+            if mode == 'linear':
+                # 切到直线后先稳 0.5 秒再做航向保持（转向残留的旋转还没停）
+                self.settle_until = time.time() + 0.5
         self.last_mode = mode
+        self.cmd_vx = vx
+        self.cmd_wz = wz
+        self.base_units = (unit_l, unit_r)
 
         self.get_logger().info(
             'RX cmd_vel vx=%.2f wz=%.2f → 目标 M1=%.1f M2=%.1f M3=%.1f M4=%.1f'
@@ -257,8 +284,7 @@ class ChassisNode(Node):
                     self.current[i] = tgt
                     self.kick[i] = self.kick_cycles
                 else:
-                    # 运行中反向（比如原地转→后退）：只走正常斜坡，
-                    # 否则单侧被放大 2.5 倍会导致跑偏
+                    # 运行中反向（原地转→后退）：只走正常斜坡，避免单侧 2.5 倍导致跑偏
                     self.current[i] = cur + math.copysign(self.ramp, tgt - cur)
                 continue
             if self.kick[i] > 0:
@@ -315,6 +341,51 @@ class ChassisNode(Node):
             elif self.low_voltage:
                 self.low_voltage = False
                 self.get_logger().info('电压恢复 %d mV，可继续驱动' % mv)
+
+        # ---- 直线航向保持：有前进/后退、没有转向指令时，用姿态传感器(陀螺仪)稳住直线 ----
+        straight_ok = (self.straight_kp > 0 and abs(self.cmd_wz) < 0.05
+                       and abs(self.cmd_vx) > 0.02
+                       and self.use_imu and self.imu is not None
+                       and (time.time() - self.imu_ok_t) < self.imu_timeout
+                       and self.last_mode == 'linear'
+                       and time.time() > self.settle_until)
+        if straight_ok:
+            if not self.hold_active:
+                # 进入直行：锁住当前航向作为目标，之后偏了就拉回来
+                self.hold_active = True
+                self.straight_th = self.th
+                self.trim_i = 0.0
+                self.trim_acc = 0.0
+            ul, ur = self.base_units
+            scale = (self.track / 2.0) * self.spd_per_ms
+            # 角度误差 + 角速度 双环：偏航角越大、转得越快，修正量越大
+            e = math.atan2(math.sin(self.th - self.straight_th),
+                           math.cos(self.th - self.straight_th))
+            k_rate = self.straight_kp * self.imu_wz * scale
+            k_ang = self.straight_kth * e * scale
+            # 积分只由角速度驱动（消除左右轮机械不对称），限幅、慢积分
+            if abs(self.imu_wz) < 0.12:
+                self.trim_i = max(-3.0, min(3.0,
+                    self.trim_i + k_rate * (1.0 / self.rate_hz) * 0.4))
+            k_total = max(-6.0, min(6.0, k_rate + k_ang + self.trim_i))
+            self.trim_acc += k_total
+            c_int = int(round(self.trim_acc))
+            self.trim_acc -= c_int
+            # 正修：左轮加速、右轮减速 → 车头向右拉回
+            ul = max(-self.max_units, min(self.max_units, ul + c_int))
+            ur = max(-self.max_units, min(self.max_units, ur - c_int))
+            self.target[0] = self.signs[0] * ul
+            self.target[1] = self.signs[1] * ul
+            self.target[2] = self.signs[2] * ur
+            self.target[3] = self.signs[3] * ur
+            self.get_logger().info(
+                '直行修正: 偏差=%+.1f° 角速度=%+.3f 轮速修正=%+d (%.1f/%.1f)'
+                % (math.degrees(e), self.imu_wz, c_int, ul, ur),
+                throttle_duration_sec=1.0)
+        else:
+            self.hold_active = False
+            self.trim_i = 0.0
+            self.trim_acc = 0.0
 
         self._ramp()
         try:

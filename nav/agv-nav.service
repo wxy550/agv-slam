@@ -1,0 +1,19 @@
+[Unit]
+Description=AGV 导航模式：静态地图 + AMCL + Nav2（无 SLAM）
+After=network.target
+
+[Service]
+Type=simple
+User=ztl
+WorkingDirectory=/home/ztl/agv_ws
+Environment=HOME=/home/ztl
+Environment=ROS_DOMAIN_ID=0
+Environment=ROS_LOCALHOST_ONLY=0
+Environment=RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
+ExecStart=/bin/bash -c 'source /opt/ros/humble/setup.bash && source /home/ztl/agv_ws/install/setup.bash && exec ros2 launch agv_base nav2_agv.launch.py'
+Restart=on-failure
+RestartSec=5
+KillMode=control-group
+
+[Install]
+WantedBy=multi-user.target

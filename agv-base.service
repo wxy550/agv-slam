@@ -1,0 +1,19 @@
+[Unit]
+Description=AGV 全栈：底盘 + 网页 + 雷达 + 扫描预处理 + SLAM
+After=network.target
+
+[Service]
+Type=simple
+User=ztl
+WorkingDirectory=/home/ztl/agv_ws
+Environment=HOME=/home/ztl
+Environment=ROS_DOMAIN_ID=0
+Environment=ROS_LOCALHOST_ONLY=0
+Environment=RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
+ExecStart=/bin/bash -c 'source /opt/ros/humble/setup.bash && source /home/ztl/agv_ws/install/setup.bash && exec ros2 launch agv_base agv.launch.py'
+Restart=on-failure
+RestartSec=5
+KillMode=control-group
+
+[Install]
+WantedBy=multi-user.target

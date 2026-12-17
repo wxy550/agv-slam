@@ -9,8 +9,8 @@ setup(
     data_files=[
         ('share/ament_index/resource_index/packages', ['resource/' + package_name]),
         ('share/' + package_name, ['package.xml']),
-        ('share/' + package_name + '/launch', ['launch/agv.launch.py', 'launch/slam.launch.py', 'launch/foxglove.launch.py', 'launch/hector.launch.py']),
-        ('share/' + package_name + '/config', ['config/slam_params.yaml', 'config/hector_params.yaml']),
+        ('share/' + package_name + '/launch', ['launch/agv.launch.py', 'launch/slam.launch.py', 'launch/foxglove.launch.py', 'launch/hector.launch.py', 'launch/nav2_agv.launch.py']),
+        ('share/' + package_name + '/config', ['config/slam_params.yaml', 'config/hector_params.yaml', 'config/nav2_params.yaml']),
     ],
     install_requires=['setuptools'],
     zip_safe=True,
@@ -29,6 +29,7 @@ setup(
             'map_filter = agv_base.map_filter:main',
             'scan_preprocess = agv_base.scan_preprocess:main',
             'scan_align = agv_base.scan_align:main',
+            'nav_goal = agv_base.nav_goal:main',
         ],
     },
 )

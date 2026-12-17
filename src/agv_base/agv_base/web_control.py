@@ -28,8 +28,9 @@ import rclpy
 from rclpy.node import Node
 from rclpy.time import Time
 from rclpy.executors import ExternalShutdownException
-from geometry_msgs.msg import Twist
-from nav_msgs.msg import OccupancyGrid, Odometry
+from geometry_msgs.msg import Twist, PoseStamped, PoseWithCovarianceStamped
+from nav_msgs.msg import OccupancyGrid, Odometry, Path
+from std_msgs.msg import Bool, String
 from sensor_msgs.msg import LaserScan
 from tf2_ros import Buffer, TransformListener
 from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy, HistoryPolicy
@@ -62,6 +63,16 @@ INDEX_HTML = r"""<!DOCTYPE html>
   button.stop.on { background:#8b2c35; color:#fff; }
   .muted { color:var(--dim); font-size:13px; text-align:center; line-height:1.5; }
   button.mini { padding:4px 10px; font-size:12px; border-radius:8px; margin-left:6px; }
+  .navbox { background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:10px; display:grid; gap:8px; }
+  #cv { width:100%; height:auto; display:block; border-radius:10px; background:#7f7f7f;
+        cursor:crosshair; touch-action:manipulation; }
+  .navrow { display:flex; gap:10px; justify-content:center; }
+  .navrow label { color:var(--dim); font-size:13px; display:flex; flex-direction:column; gap:3px; }
+  .navrow input { width:130px; background:#0d1117; color:var(--fg); border:1px solid var(--line);
+                  border-radius:8px; padding:8px; font-size:14px; text-align:center; }
+  .navbtn { padding:14px 6px; font-size:16px; border-radius:10px; }
+  .tool { padding:10px 6px; font-size:14px; border-radius:10px; }
+  .tool.on { background:#1f6feb; border-color:#1f6feb; color:#fff; }
 </style>
 </head>
 <body>
@@ -71,7 +82,26 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <small><span id="kmh">0.00</span> km/h · 档 <span id="lv">8</span> · <span id="volt">--</span> V</small>
   </div>
 
+  <div class="navbox">
+    <canvas id="cv" width="378" height="436"></canvas>
+    <div class="row two">
+      <button id="btnGoalMode" class="tool on">点击设终点</button>
+      <button id="btnInitMode" class="tool">点击设初始位姿</button>
+    </div>
+    <div class="navrow">
+      <label>朝向 (°)<input id="gyaw" type="number" step="5" value="0"></label>
+      <label>选择<input id="gtxt" type="text" readonly value="未选终点"></label>
+    </div>
+    <div class="row two">
+      <button id="btnGo" class="navbtn">▶ 开始导航</button>
+      <button id="btnCancel" class="navbtn">■ 取消导航</button>
+    </div>
+    <div class="muted" id="navmsg">导航：--</div>
+    <div class="muted">点地图选终点（红圈）→ 开始导航；蓝箭头是机器人</div>
+  </div>
 
+
+  <div id="pad" style="display:grid;gap:10px">
   <div class="row two">
     <button id="fwd"   data-k="dir" data-v="1">▲ 前进</button>
     <button id="left"  data-k="turn" data-v="-1">◀ 左</button>
@@ -84,14 +114,18 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <button id="spinl">⟲ 原地左转</button>
     <button id="spinr">原地右转 ⟳</button>
   </div>
-  <div class="row two">
+  <div class="row">
     <button class="stop" id="stop">■ 停 车</button>
-    <button id="fast" style="font-size:18px">+ 加速 / − 减速</button>
+  </div>
+  <div class="row two">
+    <button id="up" style="font-size:19px">＋ 加速</button>
+    <button id="down" style="font-size:19px">− 减速</button>
   </div>
   <div class="muted">
     <button class="mini" id="reset">重新建图</button>
   </div>
   <div class="muted">可同时按「前进 + 左/右」走弧线；松开即停</div>
+  </div>
 </div>
 
 <script>
@@ -200,11 +234,15 @@ window.addEventListener('keyup', e => {
 });
 
 // ---------- 加速/减速 ----------
-document.getElementById('fast').addEventListener('pointerdown', e => {
+document.getElementById('up').addEventListener('pointerdown', e => {
   e.preventDefault();
-  const toUp = level < 20;
-  level = toUp ? Math.min(20, level + 1) : 3;   // 到顶后回到最低档
-  send('/cmd?c=' + (toUp ? 'up' : 'down'));
+  level = Math.min(20, level + 1);
+  send('/cmd?c=up');
+});
+document.getElementById('down').addEventListener('pointerdown', e => {
+  e.preventDefault();
+  level = Math.max(3, level - 1);
+  send('/cmd?c=down');
 });
 
 // ---------- 安全：失焦即停 ----------
@@ -218,6 +256,115 @@ document.getElementById('reset').addEventListener('pointerdown', async e => {
   alert(r.ok ? '已重置建图服务' : ('重置失败: ' + (r.msg || '')));
 });
 
+// ---------- 地图 / 导航 ----------
+let MAP = null, MAPIMG = null, GOAL = null, INITMODE = false, ROBOT = [0, 0, 0];
+function navOk(u) {
+  fetch(u).then(r => r.json()).then(j => { if (!j.ok) alert(j.msg || '失败'); }).catch(() => {});
+}
+function setMode(init) {
+  INITMODE = init;
+  document.getElementById('btnGoalMode').classList.toggle('on', !init);
+  document.getElementById('btnInitMode').classList.toggle('on', init);
+}
+document.getElementById('btnGoalMode').onclick = () => setMode(false);
+document.getElementById('btnInitMode').onclick = () => setMode(true);
+document.getElementById('btnGo').onclick = () => {
+  if (!GOAL) { alert('请先在地图上点击选择终点'); return; }
+  const yaw = document.getElementById('gyaw').value;
+  navOk(`/goal?x=${GOAL.x.toFixed(2)}&y=${GOAL.y.toFixed(2)}&yaw=${yaw}`);
+};
+document.getElementById('btnCancel').onclick = () => navOk('/cancel_goal');
+
+const cv = document.getElementById('cv');
+cv.addEventListener('click', ev => {
+  if (!MAP) return;
+  const r = cv.getBoundingClientRect();
+  const px = (ev.clientX - r.left) / r.width * cv.width;
+  const py = (ev.clientY - r.top) / r.height * cv.height;
+  const S = cv.width / MAP.w;
+  const wx = MAP.ox + (px / S) * MAP.res;
+  const wy = MAP.oy + MAP.h * MAP.res - (py / S) * MAP.res;
+  if (INITMODE) {
+    const yaw = document.getElementById('gyaw').value;
+    navOk(`/initialpose?x=${wx.toFixed(2)}&y=${wy.toFixed(2)}&yaw=${yaw}`);
+    document.getElementById('gtxt').value = `初始 (${wx.toFixed(2)}, ${wy.toFixed(2)})`;
+  } else {
+    GOAL = { x: wx, y: wy };
+    const yaw = Math.round(Math.atan2(wy - ROBOT[1], wx - ROBOT[0]) * 180 / Math.PI);
+    document.getElementById('gyaw').value = yaw;
+    document.getElementById('gtxt').value = `终点 (${wx.toFixed(2)}, ${wy.toFixed(2)})`;
+    redraw();
+  }
+});
+
+function buildMap(g) {
+  const m = MAP;
+  const off = document.createElement('canvas');
+  off.width = m.w; off.height = m.h;
+  const ictx = off.getContext('2d');
+  const img = ictx.createImageData(m.w, m.h);
+  let bin;
+  try { bin = atob(g.grid); } catch (e) { return; }
+  for (let j = 0; j < m.h; j++) {
+    const src = j * m.w, dst = (m.h - 1 - j) * m.w;
+    for (let i = 0; i < m.w; i++) {
+      const v = bin.charCodeAt(src + i) & 0xFF;
+      let c;
+      if (v === 255) c = 128;
+      else c = Math.max(0, Math.min(255, Math.round(255 - v * 2.55)));
+      const o = (dst + i) * 4;
+      img.data[o] = c; img.data[o+1] = c; img.data[o+2] = c; img.data[o+3] = 255;
+    }
+  }
+  ictx.putImageData(img, 0, 0);
+  MAPIMG = off;
+}
+
+function redraw() {
+  if (!MAP || !MAPIMG) return;
+  if (cv.width !== MAP.w * 2) { cv.width = MAP.w * 2; cv.height = MAP.h * 2; }
+  const S = cv.width / MAP.w;
+  const ctx = cv.getContext('2d');
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(MAPIMG, 0, 0, cv.width, cv.height);
+  const P = (x, y) => [ (x - MAP.ox) / MAP.res * S, (MAP.h - (y - MAP.oy) / MAP.res) * S ];
+  if (MAP.path && MAP.path.length > 1) {
+    ctx.strokeStyle = '#00e5ff'; ctx.lineWidth = Math.max(1, S * 0.5);
+    ctx.beginPath();
+    MAP.path.forEach((p, i) => { const q = P(p[0], p[1]); i ? ctx.lineTo(q[0], q[1]) : ctx.moveTo(q[0], q[1]); });
+    ctx.stroke();
+  }
+  if (GOAL) {
+    const q = P(GOAL.x, GOAL.y);
+    ctx.beginPath(); ctx.arc(q[0], q[1], Math.max(3, S * 1.8), 0, Math.PI * 2);
+    ctx.strokeStyle = '#ff4040'; ctx.lineWidth = Math.max(1.5, S * 0.6); ctx.stroke();
+    ctx.fillStyle = '#ff4040';
+    ctx.beginPath(); ctx.arc(q[0], q[1], Math.max(1.5, S * 0.7), 0, Math.PI * 2); ctx.fill();
+  }
+  const rq = P(ROBOT[0], ROBOT[1]);
+  const th = ROBOT[2], L = Math.max(4, S * 2.4);
+  ctx.fillStyle = '#1f6feb';
+  ctx.beginPath();
+  ctx.moveTo(rq[0] + Math.cos(th) * L, rq[1] - Math.sin(th) * L);
+  ctx.lineTo(rq[0] + Math.cos(th + 2.4) * L * 0.6, rq[1] - Math.sin(th + 2.4) * L * 0.6);
+  ctx.lineTo(rq[0] + Math.cos(th - 2.4) * L * 0.6, rq[1] - Math.sin(th - 2.4) * L * 0.6);
+  ctx.closePath(); ctx.fill();
+}
+
+async function refreshMap() {
+  try {
+    const m = await fetch('/mapjson').then(r => r.json());
+    if (!m.ready) return;
+    const changed = !MAP || MAP.stamp !== m.stamp;
+    MAP = m; ROBOT = m.robot || [0, 0, 0];
+    if (changed) {
+      const g = await fetch('/mapgrid').then(r => r.json());
+      if (g.ready) buildMap(g);
+    }
+    redraw();
+  } catch (e) {}
+}
+
 // ---------- 状态轮询 ----------
 async function poll() {
   try {
@@ -227,7 +374,26 @@ async function poll() {
     document.getElementById('lv').textContent = s.speed;
     document.getElementById('volt').textContent = s.volt ? (s.volt / 1000).toFixed(2) : '--';
     level = s.speed;
+    const nm = document.getElementById('navmsg');
+    if (s.nav) {
+      let d = null;
+      try { d = JSON.parse(s.nav); } catch (e) {}
+      if (d) {
+        const names = { idle:'空闲', sending:'发送目标', running:'导航中',
+                        succeeded:'已到达', failed:'失败', canceled:'已取消' };
+        nm.textContent = '导航：' + (names[d.state] || d.state) +
+          (d.remaining != null ? ('，剩余 ' + d.remaining + ' m') : '') +
+          (d.message ? ('（' + d.message + '）') : '');
+      } else {
+        nm.textContent = '导航：' + s.nav;
+      }
+    } else if (s.drive === false) {
+      nm.textContent = '导航模式（手动驾驶已禁用）';
+    }
+    const pad = document.getElementById('pad');
+    if (pad) pad.style.display = (s.drive === false) ? 'none' : '';
   } catch (e) {}
+  refreshMap();
   setTimeout(poll, 300);
 }
 poll();
@@ -246,7 +412,9 @@ class WebControl(Node):
         self.max_v = float(p('max_linear', 0.25).value)   # 最高档对应的线速度
         self.turn_rate = float(p('turn_rate', 0.8).value)  # 弧线转弯角速度
         self.spin_rate = float(p('spin_rate', 1.4).value)  # 原地转角速度
-        self.deadman = float(p('deadman_s', 0.6).value)    # 网页多久没指令就停
+        self.deadman = float(p('deadman_s', 1.5).value)    # 网页多久没指令就停
+        self.drive_enabled = bool(p('drive_enabled', True).value)  # 导航模式设 False：不发布 cmd_vel
+        self.nav_status = ''
 
         # TF：拿到 map 坐标系下的车体位姿（只有客户端在看地图时才查询，开销很小）
         self.tf_buffer = Buffer()
@@ -280,10 +448,24 @@ class WebControl(Node):
         self._omega = 0.0
         self._last_yaw = None
         self._last_yaw_t = None
-        # 页面不再显示地图，服务端不订阅 /map 和 /scan（省 CPU）
+        # 网页地图：/map（latched）+ /plan
+        self.map_msg = None
+        self.plan_msg = None
+        self._grid_key = None
+        self._grid_b64 = None
+        self._grid_stamp = ''
 
         self.pub = self.create_publisher(Twist, 'cmd_vel', 10)
+        # 导航模式用：目标 / 取消 / 初始位姿 / 导航状态
+        self.goal_pub = self.create_publisher(PoseStamped, 'nav_goal_request', 10)
+        self.cancel_pub = self.create_publisher(Bool, 'goal_cancel', 10)
+        self.init_pub = self.create_publisher(PoseWithCovarianceStamped, 'initialpose', 10)
+        self.create_subscription(String, 'nav_status', self.on_nav_status, 10)
         self.create_subscription(Odometry, 'odom', self.on_odom, 20)
+        map_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                             reliability=ReliabilityPolicy.RELIABLE)
+        self.create_subscription(OccupancyGrid, 'map', self.on_map, map_qos)
+        self.create_subscription(Path, 'plan', self.on_plan, 10)
         self.create_timer(0.05, self.on_timer)     # 20 Hz 持续下发
         self.create_timer(1.0, self.on_volt)
 
@@ -301,8 +483,60 @@ class WebControl(Node):
         except Exception:
             pass
 
+    def on_nav_status(self, msg: String):
+        self.nav_status = msg.data
+
     def on_map(self, msg: OccupancyGrid):
         self.map_msg = msg
+
+    def on_plan(self, msg: Path):
+        self.plan_msg = msg
+
+    def _map_stamp(self):
+        m = self.map_msg
+        if m is None:
+            return ''
+        i = m.info
+        return '%d.%d.%d.%d.%.2f.%.2f.%.3f' % (
+            i.width, i.height, m.header.stamp.sec, m.header.stamp.nanosec,
+            i.origin.position.x, i.origin.position.y, i.resolution)
+
+    def get_map_meta(self):
+        m = self.map_msg
+        if m is None:
+            return {'ready': False}
+        x, y, th = self._robot_pose()
+        path = []
+        if self.plan_msg is not None:
+            ps = self.plan_msg.poses
+            step = max(1, len(ps) // 80)
+            path = [[round(p.pose.position.x, 3), round(p.pose.position.y, 3)]
+                    for p in ps[::step]]
+        i = m.info
+        return {
+            'ready': True,
+            'w': i.width, 'h': i.height,
+            'res': i.resolution,
+            'ox': i.origin.position.x, 'oy': i.origin.position.y,
+            'stamp': self._map_stamp(),
+            'robot': [round(x, 3), round(y, 3), round(th, 3)],
+            'path': path,
+        }
+
+    def get_map_grid(self):
+        m = self.map_msg
+        if m is None:
+            return {'ready': False}
+        key = self._map_stamp()
+        if key != self._grid_key:
+            try:
+                self._grid_b64 = base64.b64encode(
+                    bytes((v & 0xFF) for v in m.data)).decode()
+            except Exception:
+                return {'ready': False}
+            self._grid_key = key
+            self._grid_stamp = key
+        return {'ready': True, 'stamp': self._grid_stamp, 'grid': self._grid_b64}
 
     def on_scan(self, msg: LaserScan):
         self.scan_msg = msg
@@ -513,6 +747,8 @@ class WebControl(Node):
 
     def publish_now(self):
         """收到指令立刻下发一次（不等定时器），定时器继续负责保活。"""
+        if not self.drive_enabled:
+            return
         with self.lock:
             st = dict(self.state)
         now = time.time()
@@ -524,6 +760,8 @@ class WebControl(Node):
         self.pub.publish(cmd)
 
     def on_timer(self):
+        if not self.drive_enabled:
+            return      # 导航模式：/cmd_vel 交给 Nav2（velocity_smoother）
         with self.lock:
             st = dict(self.state)
         now = time.time()
@@ -578,6 +816,9 @@ class WebControl(Node):
                     return
 
                 if u.path == '/reset-slam':
+                    if not node.drive_enabled:
+                        self._json({'ok': False, 'msg': '导航模式下不能重新建图，请先切回建图模式'})
+                        return
                     try:
                         # 现在所有节点都在 agv-base 一个服务里 → 重启它即重置地图
                         # 延迟 1 秒执行，先把 HTTP 响应返回给页面
@@ -592,6 +833,7 @@ class WebControl(Node):
                     return
 
                 if u.path == '/status':
+                    px, py, pth = node._robot_pose()
                     self._json({
                         'v': st['v'], 'h': st['h'], 'pivot': st['pivot'],
                         'speed': st['speed'],
@@ -600,10 +842,74 @@ class WebControl(Node):
                         'cmd_x': round(node.cmd_x, 3),
                         'cmd_z': round(node.cmd_z, 3),
                         'link': 'OK',
+                        'drive': node.drive_enabled,
+                        'nav': node.nav_status,
+                        'pose': [round(px, 3), round(py, 3), round(pth, 3)],
                     })
                     return
 
+                if u.path == '/mapjson':
+                    self._json(node.get_map_meta())
+                    return
+
+                if u.path == '/mapgrid':
+                    self._json(node.get_map_grid())
+                    return
+
+                if u.path == '/pose':
+                    px, py, pth = node._robot_pose()
+                    self._json({'ok': 1, 'x': round(px, 3), 'y': round(py, 3),
+                                'yaw': round(pth, 3)})
+                    return
+
+                if u.path == '/goal':
+                    try:
+                        gx = float(q.get('x', ['0'])[0])
+                        gy = float(q.get('y', ['0'])[0])
+                        gyaw = float(q.get('yaw', ['0'])[0])   # 度
+                    except Exception as e:
+                        self._json({'ok': 0, 'msg': '参数错误: %s' % e}); return
+                    g = PoseStamped()
+                    g.header.frame_id = 'map'
+                    g.header.stamp = node.get_clock().now().to_msg()
+                    g.pose.position.x = gx
+                    g.pose.position.y = gy
+                    g.pose.orientation.z = math.sin(math.radians(gyaw) / 2.0)
+                    g.pose.orientation.w = math.cos(math.radians(gyaw) / 2.0)
+                    node.goal_pub.publish(g)
+                    self._json({'ok': 1, 'x': gx, 'y': gy, 'yaw': gyaw})
+                    return
+
+                if u.path == '/cancel_goal':
+                    node.cancel_pub.publish(Bool(data=True))
+                    self._json({'ok': 1})
+                    return
+
+                if u.path == '/initialpose':
+                    try:
+                        ix = float(q.get('x', ['0'])[0])
+                        iy = float(q.get('y', ['0'])[0])
+                        iyaw = float(q.get('yaw', ['0'])[0])   # 度
+                    except Exception as e:
+                        self._json({'ok': 0, 'msg': '参数错误: %s' % e}); return
+                    ip = PoseWithCovarianceStamped()
+                    ip.header.frame_id = 'map'
+                    ip.header.stamp = node.get_clock().now().to_msg()
+                    ip.pose.pose.position.x = ix
+                    ip.pose.pose.position.y = iy
+                    ip.pose.pose.orientation.z = math.sin(math.radians(iyaw) / 2.0)
+                    ip.pose.pose.orientation.w = math.cos(math.radians(iyaw) / 2.0)
+                    cov = [0.0] * 36
+                    cov[0] = 0.25; cov[7] = 0.25; cov[35] = 0.0685
+                    ip.pose.covariance = cov
+                    node.init_pub.publish(ip)
+                    self._json({'ok': 1, 'x': ix, 'y': iy, 'yaw': iyaw})
+                    return
+
                 if u.path == '/drive':
+                    if not node.drive_enabled:
+                        self._json({'ok': 0, 'msg': '导航模式下手动驾驶已禁用'})
+                        return
                     with node.lock:
                         st['v'] = int(q.get('v', ['0'])[0])
                         st['h'] = int(q.get('h', ['0'])[0])
@@ -614,6 +920,9 @@ class WebControl(Node):
 
                 if u.path == '/cmd':
                     c = q.get('c', [''])[0]
+                    if (not node.drive_enabled) and c in ('stop', 'spinleft', 'spinright'):
+                        self._json({'ok': 0, 'msg': '导航模式下手动驾驶已禁用'})
+                        return
                     with node.lock:
                         if c == 'stop':
                             st['v'] = st['h'] = st['pivot'] = 0
