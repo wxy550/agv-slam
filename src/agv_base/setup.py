@@ -30,6 +30,7 @@ setup(
             'scan_preprocess = agv_base.scan_preprocess:main',
             'scan_align = agv_base.scan_align:main',
             'nav_goal = agv_base.nav_goal:main',
+            'pose_feed = agv_base.pose_feed:main',
         ],
     },
 )

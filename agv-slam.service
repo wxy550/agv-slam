@@ -1,0 +1,18 @@
+[Unit]
+Description=AGV SLAM (slam_toolbox online mapping)
+After=agv-base.service
+Wants=agv-base.service
+
+[Service]
+Type=simple
+User=ztl
+WorkingDirectory=/home/ztl/agv_ws
+Environment=HOME=/home/ztl
+Environment=ROS_DOMAIN_ID=2
+ExecStart=/bin/bash -c 'source /opt/ros/humble/setup.bash && source /home/ztl/agv_ws/install/setup.bash && exec ros2 launch agv_base slam.launch.py'
+Restart=on-failure
+RestartSec=5
+KillMode=control-group
+
+[Install]
+WantedBy=multi-user.target

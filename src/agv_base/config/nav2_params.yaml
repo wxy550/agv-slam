@@ -4,20 +4,20 @@
 amcl:
   ros__parameters:
     use_sim_time: false
-    alpha1: 0.2
-    alpha2: 0.2
-    alpha3: 0.2
-    alpha4: 0.2
+    alpha1: 0.3
+    alpha2: 0.3
+    alpha3: 0.3
+    alpha4: 0.3
     alpha5: 0.05
     base_frame_id: base_link
     beam_skip_distance: 0.5
     beam_skip_error_threshold: 0.9
     beam_skip_threshold: 0.3
-    do_beamskip: true
+    do_beamskip: false
     global_frame_id: map
     lambda_short: 0.1
     laser_likelihood_max_dist: 2.0
-    laser_max_range: 8.0
+    laser_max_range: 6.0
     laser_min_range: 0.1
     laser_model_type: likelihood_field
     max_beams: 60
@@ -33,16 +33,16 @@ amcl:
     save_pose_rate: 0.5
     set_initial_pose: true
     initial_pose:
-      x: 0.39
-      y: 0.86
+      x: 0.23
+      y: -1.19
       z: 0.0
-      yaw: -0.175
+      yaw: 0.157
     always_reset_initial_pose: false
-    sigma_hit: 0.12
-    tf_broadcast: true
+    sigma_hit: 0.10
+    tf_broadcast: false
     transform_tolerance: 0.5
-    update_min_a: 0.05
-    update_min_d: 0.05
+    update_min_a: 0.02
+    update_min_d: 0.02
     z_hit: 0.85
     z_max: 0.05
     z_rand: 0.15
@@ -115,7 +115,7 @@ bt_navigator_rclcpp_node:
 controller_server:
   ros__parameters:
     use_sim_time: false
-    controller_frequency: 8.0
+    controller_frequency: 12.0
     min_x_velocity_threshold: 0.001
     min_y_velocity_threshold: 0.001
     min_theta_velocity_threshold: 0.001
@@ -133,27 +133,29 @@ controller_server:
       stateful: true
       plugin: nav2_controller::SimpleGoalChecker
       xy_goal_tolerance: 0.1
-      yaw_goal_tolerance: 0.15
+      # 到达后的最终朝向交给 nav_goal 用 /cmd_rotate_deg 精确对准（chassis IMU 闭环），
+      # Nav2 只管把车送到位置，不再用 DWB 慢速转到 yaw（这里放宽容差）。
+      yaw_goal_tolerance: 3.14159
     FollowPath:
       plugin: dwb_core::DWBLocalPlanner
       debug_trajectory_details: false
-      min_vel_x: -0.08
+      min_vel_x: 0.0
       min_vel_y: 0.0
-      max_vel_x: 0.18
+      max_vel_x: 0.30
       max_vel_y: 0.0
-      max_vel_theta: 0.6
+      max_vel_theta: 1.2
       min_speed_xy: 0.0
-      max_speed_xy: 0.18
+      max_speed_xy: 0.30
       min_speed_theta: 0.0
-      acc_lim_x: 0.35
+      acc_lim_x: 0.70
       acc_lim_y: 0.0
-      acc_lim_theta: 0.8
-      decel_lim_x: -0.35
+      acc_lim_theta: 1.8
+      decel_lim_x: -0.70
       decel_lim_y: 0.0
-      decel_lim_theta: -0.8
-      vx_samples: 6
+      decel_lim_theta: -1.8
+      vx_samples: 8
       vy_samples: 1
-      vtheta_samples: 9
+      vtheta_samples: 20
       sim_time: 1.2
       linear_granularity: 0.05
       angular_granularity: 0.05
@@ -171,12 +173,12 @@ controller_server:
       - PathDist
       - GoalDist
       BaseObstacle.scale: 0.02
-      PathAlign.scale: 32.0
+      PathAlign.scale: 40.0
       PathAlign.forward_point_distance: 0.1
-      GoalAlign.scale: 24.0
+      GoalAlign.scale: 12.0
       GoalAlign.forward_point_distance: 0.1
-      PathDist.scale: 32.0
-      GoalDist.scale: 24.0
+      PathDist.scale: 40.0
+      GoalDist.scale: 12.0
       RotateToGoal.scale: 12.0
       RotateToGoal.slowing_factor: 5.0
       RotateToGoal.lookahead_time: -1.0
@@ -206,7 +208,7 @@ local_costmap:
       inflation_layer:
         plugin: nav2_costmap_2d::InflationLayer
         cost_scaling_factor: 5.0
-        inflation_radius: 0.28
+        inflation_radius: 0.5
       obstacle_layer:
         plugin: nav2_costmap_2d::ObstacleLayer
         enabled: true
@@ -240,7 +242,7 @@ global_costmap:
       footprint: '[[0.16, 0.14], [0.16, -0.14], [-0.16, -0.14], [-0.16, 0.14]]'
       footprint_padding: 0.01
       resolution: 0.05
-      track_unknown_space: false
+      track_unknown_space: true
       plugins:
       - static_layer
       - obstacle_layer
@@ -265,7 +267,7 @@ global_costmap:
       inflation_layer:
         plugin: nav2_costmap_2d::InflationLayer
         cost_scaling_factor: 5.0
-        inflation_radius: 0.28
+        inflation_radius: 0.5
       always_send_full_costmap: true
   global_costmap_client:
     ros__parameters:
@@ -295,7 +297,7 @@ planner_server:
       plugin: nav2_navfn_planner/NavfnPlanner
       tolerance: 0.3
       use_astar: true
-      allow_unknown: true
+      allow_unknown: false
     bond_heartbeat_period: 0.5
 planner_server_rclcpp_node:
   ros__parameters:
@@ -334,9 +336,9 @@ behavior_server:
     transform_tolerance: 0.5
     use_sim_time: false
     simulate_ahead_time: 2.0
-    max_rotational_vel: 0.6
+    max_rotational_vel: 1.4
     min_rotational_vel: 0.1
-    rotational_acc_lim: 0.8
+    rotational_acc_lim: 2.5
     bond_heartbeat_period: 0.5
 robot_state_publisher:
   ros__parameters:
@@ -354,25 +356,25 @@ waypoint_follower:
 velocity_smoother:
   ros__parameters:
     use_sim_time: false
-    smoothing_frequency: 10.0
+    smoothing_frequency: 20.0
     scale_velocities: false
     feedback: OPEN_LOOP
     max_velocity:
-    - 0.18
+    - 0.30
     - 0.0
-    - 0.6
+    - 1.4
     min_velocity:
-    - -0.08
+    - -0.05
     - 0.0
-    - -0.6
+    - -1.4
     max_accel:
-    - 0.35
+    - 1.00
     - 0.0
-    - 0.8
+    - 2.5
     max_decel:
-    - -0.35
+    - -1.00
     - 0.0
-    - -0.8
+    - -2.5
     odom_topic: /odom
     odom_duration: 0.1
     deadband_velocity:

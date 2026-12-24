@@ -1,0 +1,1 @@
+ztl ALL=(ALL) NOPASSWD: /usr/bin/systemctl, /usr/bin/sed

@@ -1,9 +1,10 @@
-# RK3566 四驱 AGV · ROS2 底盘控制 + 激光建图
+# RK3588 四驱 AGV · ROS2 底盘控制 + SLAM 建图 + Nav2 导航
 
-> 在 RK3566（Ubuntu 22.04 + ROS2 Humble）上实现四驱滑移转向小车的
-> 网页实时控制、里程计融合、激光雷达建图，全部跑到一个 systemd 服务里。
+> 由 RK3566（DC-A566B）项目迁移到 **RK3588（DC-A588）** 的完整版本：
+> 网页控制 / IMU 闭环精确原地转 / slam_toolbox 建图 / Nav2 定位、规划、避障与到点朝向对准。
+> 当前版本：**git 806cd91（2026-12-24）**
 
-![status](https://img.shields.io/badge/ROS2-Humble-blue) ![status](https://img.shields.io/badge/platform-RK3566-green)
+![ROS2](https://img.shields.io/badge/ROS2-Humble-blue) ![platform](https://img.shields.io/badge/platform-RK3588-green)
 
 ---
 
@@ -11,192 +12,87 @@
 
 | 功能 | 说明 |
 |---|---|
-| **网页实时控制** | 浏览器/手机打开即用，手柄式按键，可组合「前进+左/右」走弧线 |
-| **差速里程计** | 4 路编码器 + MPU6050 陀螺仪融合，转弯时信陀螺仪 |
-| **激光建图** | 镭神 N10 雷达 + slam_toolbox，带扫描去畸变与 ICP 配准 |
-| **死区补偿 / 看门狗 / 欠压保护** | 低速不卡死、松手即停、低电压强制停车 |
-| **开机自启** | systemd 服务，上电即工作 |
+| **网页实时控制** | 左图右按钮（支持手机）；导航/建图两种模式，含“■ 停车”总停按钮 |
+| **精确原地转** | `chassis_node` 用陀螺仪闭环转指定角度（`/rotate?deg=`、命中 → 停止），带起步 boost、最小转速、电压去抖 |
+| **SLAM 建图** | 镭神 N10 雷达 + slam_toolbox（Karto/Ceres），scan_align 去畸变 + 相关匹配修正 odom |
+| **Nav2 导航** | Navfn 全局规划 + DWB 控制 + 恢复行为；map_server 静态地图 + AMCL |
+| **到点朝向对准** | 到达后由 `nav_goal` 用 `/cmd_rotate_deg`（IMU 闭环）对准目标 yaw |
+| **先规划再转向** | `nav_goal` 先 `ComputePathToPose` 规划，再按路线方向原地转（>90° 才转，预留 20° 边行进边修正） |
+| **0.3 m 警戒区** | 障碍进入 0.3 m（前/后扇区）→ 按距离线性减速（0.15 m 停）；网页画虚线圈，入侵变红 |
+| **安全保护** | 指令超时 0.5 s 停车、欠压（连续 2 次低才触发）、I2C 掉线保护、起步/反转 kick、直行航向保持 |
+| **开机自启** | systemd 服务：agv-base（建图）、agv-nav（导航）、agv-foxglove |
 
 ## 二、硬件
 
 | 部件 | 型号 / 参数 |
 |---|---|
-| 主控 | 定昌 DC-A566B-V02（RK3566，4×A55，1.9 GB，12 V） |
-| 驱动板 | 幻尔四路编码电机驱动模块，I2C 地址 `0x34` |
-| 电机 | JGB37-520（12 V 110 RPM）× 4 |
-| 编码器 | 11 线 × 4 倍频 × 48 减速比 = 2112 脉冲/转 |
-| 轮径 / 轮距 | 68 mm / 130 mm |
-| 雷达 | 镭神 N10（USB 串口 CH9102，230400 8N1） |
-| 姿态 | MPU6050（I2C `0x68`，与驱动板共用总线） |
+| 主控 | 定昌 DC-A588（RK3588，8 核，16 GB）|
+| 驱动板 | 幻尔四路编码电机驱动模块，I2C `0x34`（本机在 **I2C bus 5**）|
+| 姿态 | MPU6050，I2C `0x68`（与驱动板同总线）|
+| 雷达 | 镭神 N10，USB 串口（udev → `/dev/wheeltec_lidar`），230400 8N1 |
+| 轮系 | 四驱滑移转向；轮径 68 mm，轮距 130 mm；符号 `[1,-1,-1,1]` |
+| 网络 | WiFi CU_Qe7u 静态 `192.168.1.200/24`；eth0 `192.168.10.158`，eth1 `192.168.10.159` |
+| ROS | Humble，**ROS_DOMAIN_ID=2**（3566 是 0）|
 
-### 接线
-
-```
-I2C-1（6P 触摸口）         驱动板          MPU6050
-  脚1 GND          ────►   GND      ────►  GND
-  脚2 SCL          ────►   SCL      ────►  SCL
-  脚3 SDA          ────►   SDA      ────►  SDA
-  脚6 3.3V         ────►   （不接）  ────►  VCC
-```
-
-轮系映射：**M1/M2 = 左侧，M3/M4 = 右侧**，前进时 `M1 + M2 − M3 − M4 +`
-
-## 三、软件架构
+## 三、仓库结构
 
 ```
-┌────────────┐
-│ N10 雷达    │──USB──► n10_lidar ──/scan──┐
-└────────────┘                             │
-                                           ▼
-┌────────────┐                      scan_align ──/scan_pre──► slam_toolbox ──► /map
-│ 编码器      │──I2C──► chassis_node ──/odom──┘                      │
-│ MPU6050    │         │                                            ▼
-└────────────┘         └──TF odom→base_link                  TF map→odom
-                              ▲
-                       web_control ──/tmp/agv_cmd.json（DDS 后备通道）
-                              ▲
-                       浏览器 :8080
+src/agv_base/             ROS2 包：chassis_node / n10_lidar / scan_align / web_control / nav_goal
+  launch/                 agv.launch.py(建图)  nav2_agv.launch.py(导航)  slam.launch.py  foxglove.launch.py
+  config/                 nav2_params.yaml  slam_params.yaml
+maps/                     已保存地图（nav_map.yaml 为导航默认）
+scripts/                  switch_mode.sh  save_map.sh  AGV_COMMANDS.md 等板子脚本
+agv-base.service         建图全栈（底盘+雷达+scan_align+SLAM+网页，drive_enabled=True）
+agv-nav.service          导航（map_server+AMCL+Nav2+scan_align+网页+nav_goal，drive_enabled=False）
+agv-slam.service         slam_toolbox 单独服务（备用）
+agv-foxglove.service     foxglove_bridge
+udev/                    99-lidar.rules  99-i2c.rules
+sudoers.d/ztl-agv        让 ztl 免密执行 systemctl / sed（网页“重新建图”需要）
 ```
 
-| 节点 | 频率 | 职责 |
-|---|---|---|
-| `n10_lidar` | 6.3 Hz | 串口协议解析 → `/scan`（720 点） |
-| `chassis_node` | 25 Hz | 编码器+陀螺仪 → `/odom`、TF；`/cmd_vel` → I2C 电机 |
-| `scan_align` | 每帧 | 去畸变 + ICP 对齐地图 → `/scan_pre` |
-| `slam_toolbox` | 每帧 | 扫描匹配 + 位姿图 + 回环 → `/map` |
-| `web_control` | 20 Hz | 网页手柄 → `/cmd_vel` + 命令文件 |
-
-## 四、安装
+## 四、安装/恢复（在 RK3588 上）
 
 ```bash
-# 1. 依赖
-sudo apt install -y ros-humble-ros-base ros-humble-slam-toolbox \
-                    ros-humble-foxglove-bridge ros-humble-nav2-map-server
-
-# 2. 克隆
 mkdir -p ~/agv_ws/src && cd ~/agv_ws/src
-git clone https://github.com/wxy550/agv-slam.git
-# 或者直接把 src/agv_base 拷到 ~/agv_ws/src/
+git clone https://github.com/wxy550/agv-slam.git agv-slam     # 或拷贝本仓库
+ln -s agv-slam/src/agv_base ~/agv_ws/src/agv_base
+cd ~/agv_ws && source /opt/ros/humble/setup.bash && colcon build --packages-select agv_base
 
-# 3. 编译
-cd ~/agv_ws
-source /opt/ros/humble/setup.bash
-colcon build --symlink-install
-
-# 4. 串口权限（雷达）
-sudo tee /etc/udev/rules.d/99-lidar.rules <<'EOF'
-KERNEL=="ttyACM*", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d4", MODE="0666"
-EOF
-sudo udevadm control --reload && sudo udevadm trigger
-
-# 5. I2C 权限
-sudo tee /etc/udev/rules.d/99-i2c.rules <<'EOF'
-KERNEL=="i2c-[0-9]*", MODE="0666"
-EOF
-sudo udevadm control --reload && sudo udevadm trigger
+sudo cp agv-slam/*.service /etc/systemd/system/
+sudo cp agv-slam/udev/*.rules /etc/udev/rules.d/
+sudo cp agv-slam/sudoers.d/ztl-agv /etc/sudoers.d/ && sudo chmod 0440 /etc/sudoers.d/ztl-agv
+sudo udevadm control --reload && sudo systemctl daemon-reload
+cp agv-slam/scripts/switch_mode.sh agv-slam/scripts/save_map.sh ~/ && chmod +x ~/*.sh
+mkdir -p ~/maps && cp agv-slam/maps/* ~/maps/
 ```
 
-## 五、运行
+依赖：ROS2 Humble + nav2 + slam_toolbox + cyclonedds；离线 deb 见本机备份。
+
+## 五、使用
 
 ```bash
-source /opt/ros/humble/setup.bash
-source ~/agv_ws/install/setup.bash
-export ROS_LOCALHOST_ONLY=1      # 单机跑，避免 WiFi 多播干扰
-
-ros2 launch agv_base agv.launch.py
+~/switch_mode.sh map     # 建图模式（agv-base）
+~/switch_mode.sh nav     # 导航模式（agv-nav，默认地图 ~/maps/nav_map.yaml）
+~/switch_mode.sh status
 ```
+网页：`http://192.168.1.200:8080/`
 
-然后浏览器打开 `http://<板子IP>:8080/` 即可控制小车。
-
-看地图用 Foxglove：连接 `ws://<板子IP>:8765`，固定参考系 `map`，显示 `/map` 和 `/scan_pre`。
-
-## 六、话题与 TF
-
-| 话题 | 类型 | 说明 |
-|---|---|---|
-| `/scan` | LaserScan | 雷达原始扫描（frame `base_link`） |
-| `/scan_pre` | LaserScan | 去畸变 + ICP 校准后（frame `laser_aligned`） |
-| `/odom` | Odometry | 编码器 + 陀螺仪融合 |
-| `/cmd_vel` | Twist | 速度指令 |
-| `/map` | OccupancyGrid | 建图结果（5 cm 栅格） |
-| `/imu` | Imu | （可选，默认并入底盘不单独发布） |
-
-TF 树：
-
-```
-map ──slam_toolbox──► odom ──chassis_node──► base_link
-                                               │
-                                  scan_align───┴──► laser_aligned
-```
-
-## 七、关键参数
-
-### chassis_node
-
-```yaml
-wheel_radius: 0.034     # m
-track_width: 0.130      # m
-ticks_per_rev: 2112.0
-speed_per_ms: 86.0      # 1 m/s ≈ 86 单位（实测标定）
-min_unit: 4.0           # 四轮可靠转动下限
-max_speed_units: 23.0   # 防过流锁死
-publish_rate: 25.0      # Hz（驱动板要求 ≥20 Hz）
-```
-
-### slam_params.yaml
-
-```yaml
-resolution: 0.05
-minimum_travel_distance: 0.05    # 车慢，阈值要小
-minimum_travel_heading: 0.05
-map_update_interval: 0.5
-transform_publish_period: 0.02   # map→odom 50 Hz
-do_loop_closing: true
-```
-
-## 八、踩过的坑（供参考）
-
-| 问题 | 现象 | 解决 |
-|---|---|---|
-| **I2C 必须重复起始位** | 电压/编码器偶发读到 0 或错乱 | `i2c_rdwr(write, read)` 一次完成 |
-| **驱动板指令超时** | 单次下发后电机 1 秒自动停 | ≥20 Hz 持续刷新 |
-| **上电后 type/polarity 复位** | 电机不响应闭环指令 | 启动时写 `type=3, pol=1` |
-| **雷达角度镜像** | 车一转地图撕裂成圆盘 | 镭神顺时针扫描，角度取反 |
-| **时间戳滞后** | 旋转时扫描层偏移 | 时间戳取一圈中点 + 逐点去畸变 |
-| **DDS 发现不稳** | 网页正常但底盘收不到指令 | 合并到同一 launch + `ROS_LOCALHOST_ONLY=1` + 命令文件后备通道 |
-| **编译 PCL 卡死** | 1.9 GB 板子编译时 OOM | 加 2 GB swap + `-j1` |
-| **建图不更新** | 车动但地图不动 | 车速只有期望 40%，`minimum_travel_distance` 调小 |
-
-## 九、开发过程中用到的工具
-
+**建图**：切 map → 网页右栏手动开一圈 → 左栏地图实时长 → 保存：
 ```bash
-# 驱动板自检（离地！）
-ros2 run agv_base emm_check 1 --jog
-
-# 手动发布速度
-ros2 topic pub -r 20 /cmd_vel geometry_msgs/Twist "{linear: {x: 0.1}}"
-
-# 保存地图
-ros2 run nav2_map_server map_saver_cli -f ~/maps/room1 \
-  --ros-args -p map_subscribe_transient_local:=false
+~/save_map.sh myroom        # → ~/maps/myroom.pgm/.yaml
+~/save_map.sh nav_map       # 覆盖导航默认地图
 ```
+**导航**：切 nav（换图：`NAV_MAP=/home/ztl/maps/myroom.yaml ~/switch_mode.sh nav` 或改 ExecStart 的 `map:=`）→ 网页“重新定位”→ 点终点+朝向 → 开始导航。
 
-## 十、文件说明
+## 六、关键参数
 
-| 文件 | 状态 |
-|---|---|
-| `agv_base/chassis_node.py` | ✅ 使用中：底盘主节点 |
-| `agv_base/web_control.py` | ✅ 使用中：网页控制 |
-| `agv_base/n10_lidar.py` | ✅ 使用中：雷达驱动 |
-| `agv_base/scan_align.py` | ✅ 使用中：扫描配准 |
-| `agv_base/hiwonder_emm.py` | ✅ 使用中：驱动板 I2C 协议 |
-| `agv_base/mpu6050.py` | ✅ 使用中：MPU6050 裸驱动 |
-| `agv_base/emm_check.py` | ✅ 工具：驱动板自检 |
-| `agv_base/map_filter.py` | ⚠️ 实验：投票式建图（未启用） |
-| `agv_base/scan_preprocess.py` | ⚠️ 已并入 scan_align |
-| `agv_base/mpu6050_node.py` | ⚠️ 已并入 chassis_node |
-| `launch/hector.launch.py` + `config/hector_params.yaml` | ⚠️ Hector 方案（已弃用，留作对照） |
+- `chassis_node.py`：`i2c_bus=5`、`gyro_scale=120`（标定）、`lidar_yaw=-2.407`（base→laser）、`guard_radius=0.3`、`guard_stop=0.15`、`volt_low_count=2`、`rotate_min_rate=1.0`、`kick_*`（起步/反转）
+- `nav2_agv.launch.py`：`scan_align` 搜索 ±0.15m/±0.15rad、gain 0.55、150 点、`process_hz=0`、空闲自动重定位（导航/对准阶段禁用）；`nav_goal`：`align_retries=1`、`prealign_threshold_deg=90`、`prealign_margin_deg=20`
+- `nav2_params.yaml`：DWB（`min_vel_x 0`、`max_vel_theta 1.2`、`acc 0.7/1.8`、`PathAlign/PathDist 40`、`GoalAlign/GoalDist 12`、采样 8/20）；costmap `inflation_radius 0.5`；`controller_frequency 12`；`velocity_smoother` 20 Hz
+- `slam_params.yaml`：`resolution 0.05`、`scan_topic /scan_pre`、闭环参数
+- 警戒区：障碍进入 0.3 m → 按 `(d-0.15)/(0.3-0.15)` 缩放线速度；原地转不受限
 
-## 十一、License
+## 七、历史
 
-MIT
+- RK3566（DC-A566B）原始版：底盘 + 网页 + SLAM；`README` 旧版本见 git 历史（commit `49bdc6a` 及更早）
+- RK3588 迁移与迭代：`de730c5`→…→`806cd91`（I2C 总线、gyro_scale 标定、lidar_yaw、方向性警戒区、低电压去抖、DWB 调优、先规划后对准、预留 20° 等）

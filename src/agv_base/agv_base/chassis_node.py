@@ -8,8 +8,10 @@
 前进：左轮给正、右轮给负（右侧电机镜像安装），由 wheel_signs 参数控制：
     wheel_signs = [1, -1, -1, 1]   # M1+, M2-, M3-, M4+（2026-12-04 实车确认）
 
-订阅  /cmd_vel   geometry_msgs/Twist
-发布  /odom      nav_msgs/Odometry
+订阅  /cmd_vel         geometry_msgs/Twist
+      /cmd_rotate_deg  std_msgs/Float32  原地转指定角度（度，+左/-右，0=取消）
+发布  /odom            nav_msgs/Odometry
+      /rotate_status   std_msgs/String   JSON: active/target_deg/moved_deg/err_deg
       TF        odom -> base_link
       ~/stopped  std_msgs/Bool
 
@@ -18,6 +20,7 @@
 
 import json
 import math
+import os
 import threading
 import time
 
@@ -25,8 +28,9 @@ import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from geometry_msgs.msg import Twist, TransformStamped
+from sensor_msgs.msg import LaserScan
 from nav_msgs.msg import Odometry
-from std_msgs.msg import Bool
+from std_msgs.msg import Bool, Float32, Int32, String
 import tf2_ros
 
 from agv_base.hiwonder_emm import HiwonderEMM
@@ -67,11 +71,24 @@ class ChassisNode(Node):
         d('turn_boost', 0.0)         # 转弯差速补偿 m/s：外轮 +2*boost，内轮不变
         d('kick_scale', 2.5)         # 方向反转时的冲击倍数（帮助冲破静摩擦）
         d('kick_cycles', 6)          # 冲击持续周期数（30Hz 下 6 周期 = 0.2 s）
+        d('kick_max', 8.0)           # 冲击时的最大轮速单位（防起步过冲）
+        d('volt_low_count', 2)      # 连续几次采样低于阈值才算欠压（滤掉偶发误读）
+        d('guard_radius', 0.3)       # 警戒区半径 m（0=关闭）：区内有障碍→立刻减速
+        d('guard_stop', 0.15)        # 警戒区内停车距离 m
+        d('lidar_yaw', -2.407)       # base→laser 偏角 rad（只用给警戒区方向判断）
         d('use_imu', True)           # 用陀螺仪融合航向
         d('imu_weight', 0.985)       # 互补滤波系数（越大越信陀螺仪）
         d('imu_timeout', 0.3)        # IMU 数据超过该时间判为失效（秒）
         d('straight_kp', 1.0)        # 直线航向保持：角速度增益（0=关闭）
         d('straight_kth', 6.0)       # 直线航向保持：角度误差增益（1/rad）
+        # ---- 原地转角度（闭环）----
+        d('rotate_kp', 8.0)           # 比例增益：rad/s per rad 误差
+        d('rotate_max_rate', 1.6)     # rad/s（= max_angular 上限，实测 1.6 启动快）
+        d('rotate_tol_deg', 1.0)      # 到角停机阈值（度）
+        d('rotate_timeout', 15.0)     # 转超时保护（s）
+        d('rotate_boost_rate', 2.4)   # 起步中速（rad/s，<250°/s 陀螺仪量程）
+        d('rotate_boost_cycles', 60)  # 起步中速最多持续周期（25Hz 下 60=2.4s）
+        d('rotate_min_rate', 1.0)    # rad/s：小角度也至少给这个转速，避免轮速太小卡住
 
         g = self.get_parameter
         self.r = float(g('wheel_radius').value)
@@ -106,6 +123,8 @@ class ChassisNode(Node):
 
         # ---- 状态 ----
         self.low_voltage = False
+        self.volt_fail = 0
+        self._last_emm_try = 0.0
         self.kick = [0, 0, 0, 0]
         self.last_mode = 'stop'
         self.cmd_vx = 0.0
@@ -119,18 +138,41 @@ class ChassisNode(Node):
         self.i2c_err = 0
         self.kick_scale = float(g('kick_scale').value)
         self.kick_cycles = int(g('kick_cycles').value)
+        self.kick_max = float(g('kick_max').value)
+        self.guard_radius = float(g('guard_radius').value)
+        self.guard_stop = float(g('guard_stop').value)
+        self.guard_min = 1e9
+        self.guard_fwd = 1e9
+        self.guard_back = 1e9
+        self.guard_t = 0.0
+        self.lidar_yaw = float(g('lidar_yaw').value)
+        self._guard_pub_t = 0.0
         self.use_imu = bool(g('use_imu').value)
         self.imu_w = float(g('imu_weight').value)
         self.imu_timeout = float(g('imu_timeout').value)
         self.straight_kp = float(g('straight_kp').value)
         self.straight_kth = float(g('straight_kth').value)
+        self.rot_kp = float(g('rotate_kp').value)
+        self.rot_min_rate = float(g('rotate_min_rate').value)
+        self.rot_max_rate = float(g('rotate_max_rate').value)
+        self.rot_tol = math.radians(float(g('rotate_tol_deg').value))
+        self.rot_timeout = float(g('rotate_timeout').value)
+        self.rot_active = False
+        self.rot_target = 0.0
+        self.rot_start_yaw = 0.0
+        self.rot_moved = 0.0
+        self.rot_t0 = 0.0
+        self.rot_imu = False
+        self.rot_boost_left = 0
         self.get_logger().info('直行保持参数: kp=%.2f kth=%.2f' % (self.straight_kp, self.straight_kth))
         self.imu_wz = 0.0
+        self.imu_yaw = 0.0             # 陀螺仪积分航向（rad，不折返）
+        self._imu_last_t = time.monotonic()
         self.imu = None
         self.gyro_bias = (0.0, 0.0, 0.0)
         self.imu_ok_t = 0.0
         self._imu_stop = threading.Event()
-        self.gyro_scale = 131.0
+        self.gyro_scale = 120.0  # 标定: 3588 上 90°→89.55°、180°→172°（relocalize）; 131 会多转约 16%
         self._init_imu()
         self.tick = 0
         self.target = [0.0, 0.0, 0.0, 0.0]   # 目标 speed（M1~M4，含符号）
@@ -141,10 +183,15 @@ class ChassisNode(Node):
 
         # ---- ROS 接口 ----
         self.create_subscription(Twist, 'cmd_vel', self.on_cmd, 10)
+        self.create_subscription(Float32, 'cmd_rotate_deg', self.on_rotate_cmd, 5)
+        self.create_subscription(LaserScan, '/scan_raw', self.on_scan_guard, 2)
+        self.pub_guard = self.create_publisher(String, 'guard_status', 5)
         from sensor_msgs.msg import Imu
         self.create_subscription(Imu, 'imu', self.on_imu, 20)
         self.pub_odom = self.create_publisher(Odometry, 'odom', 20)
         self.pub_stop = self.create_publisher(Bool, '~/stopped', 5)
+        self.pub_batt = self.create_publisher(Int32, 'battery_mv', 5)
+        self.pub_rot = self.create_publisher(String, 'rotate_status', 10)
         self.tf_br = tf2_ros.TransformBroadcaster(self)
 
         self.timer = self.create_timer(1.0 / rate, self.on_timer)
@@ -158,7 +205,7 @@ class ChassisNode(Node):
     # ---------------- 驱动板 ----------------
     def _init_imu(self):
         try:
-            self.imu = MPU6050(1, 0x68)
+            self.imu = MPU6050(self.bus_no, 0x68)
             bx, by, bz = self.imu.gyro_bias(100, 0.004)
             self.gyro_bias = (bx, by, bz)
             self.get_logger().info(
@@ -176,6 +223,11 @@ class ChassisNode(Node):
                 try:
                     _, _, _, _, _, gz = self.imu.read_all()
                     self.imu_wz = (gz - self.gyro_bias[2]) / self.gyro_scale * d2r
+                    t_i = time.monotonic()
+                    dt_i = t_i - self._imu_last_t
+                    if 0.0 < dt_i < 0.5:
+                        self.imu_yaw += self.imu_wz * dt_i
+                    self._imu_last_t = t_i
                     self.imu_ok_t = time.time()
                 except Exception as e:
                     if not getattr(self, '_imu_err_logged', False):
@@ -191,17 +243,29 @@ class ChassisNode(Node):
         threading.Thread(target=_imu_loop, daemon=True).start()
 
     def _init_emm(self):
+        self._last_emm_try = time.time()
         for attempt in range(2):
+            emm = None
             try:
                 emm = HiwonderEMM(self.bus_no, self.addr)
                 mv = emm.voltage_mv()
                 emm.init_closed_loop(self.mtype, self.pol)
+                if self.emm is not None and self.emm is not emm:
+                    try:
+                        self.emm.close()
+                    except Exception:
+                        pass
                 self.emm = emm
                 self.get_logger().info(
                     'EMM 已连接: 电池 %d mV, type=%d pol=%d'
                     % (mv, emm.motor_type(), emm.encoder_polarity()))
                 return True
             except Exception as e:
+                if emm is not None:
+                    try:
+                        emm.close()
+                    except Exception:
+                        pass
                 self.get_logger().warn(
                     'EMM 初始化第 %d 次失败 (bus=%d): %s'
                     % (attempt + 1, self.bus_no, e))
@@ -212,9 +276,53 @@ class ChassisNode(Node):
         return False
 
     # ---------------- 控制 ----------------
+    def on_scan_guard(self, msg: LaserScan):
+        best = 1e9
+        fwd = 1e9
+        back = 1e9
+        inc = msg.angle_increment
+        a0 = msg.angle_min
+        beta = self.lidar_yaw
+        for i, v in enumerate(msg.ranges):
+            if not (v > 0.02) or not math.isfinite(v):
+                continue
+            if v < best:
+                best = v
+            a = a0 + i * inc - beta          # 转成 base 坐标系角度
+            a = math.atan2(math.sin(a), math.cos(a))
+            if abs(a) <= 1.396:              # ±80° 前扇区
+                if v < fwd:
+                    fwd = v
+            elif abs(a) >= (math.pi - 1.396):  # ±80° 后扇区
+                if v < back:
+                    back = v
+        self.guard_min = best
+        self.guard_fwd = fwd
+        self.guard_back = back
+        self.guard_t = time.time()
+
+    def _guard_scale(self, d):
+        if self.guard_radius <= 0.0 or (time.time() - self.guard_t) > 0.6:
+            return 1.0
+        if d >= self.guard_radius:
+            return 1.0
+        if d <= self.guard_stop:
+            return 0.0
+        return (d - self.guard_stop) / (self.guard_radius - self.guard_stop)
+
     def on_cmd(self, msg: Twist):
-        vx = max(-self.max_v, min(self.max_v, msg.linear.x))
-        wz = max(-self.max_w, min(self.max_w, msg.angular.z))
+        # 原地转角度进行中：忽略 0 速保活（web 20Hz 发的 0）；收到非零 cmd_vel 就中止转动
+        if self.rot_active:
+            if abs(msg.linear.x) > 0.01 or abs(msg.angular.z) > 0.01:
+                self._finish_rot('cmd_vel')
+            else:
+                return
+        self._apply_cmd(msg.linear.x, msg.angular.z)
+
+    def _apply_cmd(self, vx_raw, wz_raw, max_w=None):
+        vx = max(-self.max_v, min(self.max_v, vx_raw))
+        mw = self.max_w if max_w is None else float(max_w)
+        wz = max(-mw, min(mw, wz_raw))
         self.last_cmd_t = time.time()
 
         # 转弯差速补偿：内轮速度不变，外轮加快 2*boost
@@ -224,6 +332,12 @@ class ChassisNode(Node):
             sx = 1.0 if vx > 0 else -1.0
             vx = vx + sx * self.turn_boost
             wz = wz + math.copysign(2.0 * self.turn_boost / self.track, wz)
+
+        # 警戒区：只在“朝障碍物方向移动”时减速；原地转向 wz 不受限（否则会卡死）
+        if vx > 0.02:
+            vx *= self._guard_scale(self.guard_fwd)
+        elif vx < -0.02:
+            vx *= self._guard_scale(self.guard_back)
 
         # 差速逆解
         v_l = vx - wz * self.track / 2.0
@@ -273,6 +387,94 @@ class ChassisNode(Node):
             % (vx, wz, self.target[0], self.target[1], self.target[2], self.target[3]),
             throttle_duration_sec=1.0)
 
+    # ---------------- 原地转指定角度（IMU 闭环） ----------------
+    def _publish_rot(self, active, reason=''):
+        try:
+            self.pub_rot.publish(String(data=json.dumps({
+                'active': bool(active),
+                'reason': reason,
+                'target_deg': round(math.degrees(self.rot_target), 2),
+                'moved_deg': round(math.degrees(self.rot_moved), 2),
+                'err_deg': round(math.degrees(self.rot_target - self.rot_moved), 2),
+                'src': 'imu' if self.rot_imu else 'odom',
+            })))
+        except Exception:
+            pass
+
+    def _finish_rot(self, reason):
+        if not self.rot_active:
+            return
+        yaw = self.imu_yaw if self.rot_imu else self.th
+        self.rot_moved = yaw - self.rot_start_yaw
+        self.rot_active = False
+        self.rot_boost_left = 0
+        self.cmd_vx = 0.0
+        self.cmd_wz = 0.0
+        self.target = [0.0, 0.0, 0.0, 0.0]
+        self.current = [0.0, 0.0, 0.0, 0.0]
+        self.last_cmd_t = time.time()
+        self.get_logger().info(
+            '原地转结束(%s): 目标 %+.1f° 实际 %+.1f° 误差 %+.2f° (%s)'
+            % (reason, math.degrees(self.rot_target), math.degrees(self.rot_moved),
+               math.degrees(self.rot_target - self.rot_moved),
+               'imu' if self.rot_imu else 'odom'))
+        self._publish_rot(False, reason)
+
+    def on_rotate_cmd(self, msg: Float32):
+        deg = float(msg.data)
+        if abs(deg) < 0.01:
+            if self.rot_active:
+                self._finish_rot('cancel')
+            return
+        deg = max(-720.0, min(720.0, deg))
+        self.rot_imu = (self.use_imu and self.imu is not None
+                        and (time.time() - self.imu_ok_t) < self.imu_timeout)
+        self.rot_start_yaw = self.imu_yaw if self.rot_imu else self.th
+        self.rot_target = math.radians(deg)
+        self.rot_moved = 0.0
+        self.rot_active = True
+        self.rot_boost_left = int(self.get_parameter('rotate_boost_cycles').value)
+        self.rot_t0 = time.time()
+        self.last_cmd_t = time.time()
+        self.get_logger().info('原地转开始: 目标 %+.1f° 源=%s'
+                               % (deg, 'imu' if self.rot_imu else 'odom'))
+        self._publish_rot(True)
+
+    def _rot_step(self):
+        if not self.rot_active:
+            return
+        if self.rot_imu and (time.time() - self.imu_ok_t) > 1.0:
+            self._finish_rot('imu lost')
+            return
+        yaw = self.imu_yaw if self.rot_imu else self.th
+        self.rot_moved = yaw - self.rot_start_yaw
+        err = self.rot_target - self.rot_moved
+        if (time.time() - self.rot_t0) > self.rot_timeout:
+            self._finish_rot('timeout')
+            return
+        tol = math.radians(float(self.get_parameter('rotate_tol_deg').value))
+        if abs(err) <= tol:
+            self._finish_rot('done')
+            return
+        kp = float(self.get_parameter('rotate_kp').value)
+        wmax = float(self.get_parameter('rotate_max_rate').value)
+        w = max(-wmax, min(wmax, kp * err))
+        if abs(w) < self.rot_min_rate and abs(err) > tol:
+            w = math.copysign(self.rot_min_rate, err)
+        self.last_cmd_t = time.time()
+        # 起步中速：还没动起来时用 rotate_boost_rate（2.4rad/s，避开陀螺仪 250°/s 饱和），
+        # 一动就停（|imu_wz|>0.25），之后回到 A 控制的 w。
+        if (self.rot_boost_left > 0 and abs(self.imu_wz) < 0.25
+                and abs(err) > math.radians(10.0)):
+            br = float(self.get_parameter('rotate_boost_rate').value)
+            self._apply_cmd(0.0, math.copysign(br, err), max_w=br)
+            self.rot_boost_left -= 1
+        else:
+            if abs(self.imu_wz) > 0.25:
+                self.rot_boost_left = 0
+            self._apply_cmd(0.0, w)
+        self._publish_rot(True)
+
     def _ramp(self):
         for i in range(4):
             tgt, cur = self.target[i], self.current[i]
@@ -287,8 +489,15 @@ class ChassisNode(Node):
                     # 运行中反向（原地转→后退）：只走正常斜坡，避免单侧 2.5 倍导致跑偏
                     self.current[i] = cur + math.copysign(self.ramp, tgt - cur)
                 continue
+            # 从静止起步（直线）：也给一小段冲击帮助冲破静摩擦；转向有自己的 boost
+            if (abs(cur) < 0.5 and abs(tgt) > 0.5 and self.kick[i] <= 0
+                    and self.last_mode in ('linear', 'spin') and not self.rot_active):
+                self.current[i] = tgt
+                self.kick[i] = self.kick_cycles
+                continue
             if self.kick[i] > 0:
-                self.current[i] = tgt * self.kick_scale
+                v = max(-self.kick_max, min(self.kick_max, tgt * self.kick_scale))
+                self.current[i] = max(-self.max_units, min(self.max_units, v))
                 self.kick[i] -= 1
                 continue
             diff = tgt - cur
@@ -299,29 +508,61 @@ class ChassisNode(Node):
 
     # ---------------- 周期任务 ----------------
     def _poll_cmd_file(self):
-        """DDS 不可靠时的后备通道：直接读 web_control 写的文件。"""
+        """DDS 不可靠时的后备通道：直接读 web_control 写的文件。
+
+        只在 /cmd_vel 静默 >200ms 时才读，避免和 DDS 双路重复触发；
+        先看 mtime，避免每 40ms 解析 JSON。
+        """
+        now = time.time()
+        if self.last_cmd_t is not None and (now - self.last_cmd_t) < 0.2:
+            return
+        try:
+            st = os.stat('/tmp/agv_cmd.json')
+        except OSError:
+            return
+        if (now - st.st_mtime) > 0.5:
+            return
         try:
             with open('/tmp/agv_cmd.json') as f:
                 d = json.load(f)
-            if time.time() - float(d.get('t', 0)) < 0.5:
-                msg = Twist()
-                msg.linear.x = float(d.get('x', 0.0))
-                msg.angular.z = float(d.get('z', 0.0))
-                self.on_cmd(msg)
+            msg = Twist()
+            msg.linear.x = float(d.get('x', 0.0))
+            msg.angular.z = float(d.get('z', 0.0))
+            self.on_cmd(msg)
         except Exception:
             pass
 
     def on_timer(self):
         if self.emm is None:
+            # 驱动板没就绪（开机没上电 / I2C 掉线）：每 2s 重试，避免永久失能
+            if (time.time() - self._last_emm_try) >= 2.0:
+                self._init_emm()
             return
 
         self._poll_cmd_file()
+
+        # 原地转角度闭环（它会每周期刷新 last_cmd_t，不受看门狗影响）
+        if self.rot_active:
+            self._rot_step()
 
         # 看门狗：超时没指令就刹停
         if self.last_cmd_t is None or (time.time() - self.last_cmd_t) > self.timeout:
             if any(abs(c) > 1e-6 for c in self.current):
                 self.get_logger().info('超时无指令 → 停车', throttle_duration_sec=2.0)
             self.target = [0.0, 0.0, 0.0, 0.0]
+
+        # 警戒区状态发布（web 用）+ 日志
+        now_t = time.time()
+        if now_t - self._guard_pub_t > 0.2:
+            self._guard_pub_t = now_t
+            fresh = (now_t - self.guard_t) < 0.6
+            self.pub_guard.publish(String(data=json.dumps({
+                'r': self.guard_radius, 'stop': self.guard_stop,
+                'min': (round(self.guard_min, 2) if fresh else None),
+                'warn': bool(fresh and self.guard_min < self.guard_radius)})))
+            if fresh and self.guard_min < self.guard_radius:
+                self.get_logger().warn('⚠ 警戒区入侵: 最近 %.2f m → 减速' % self.guard_min,
+                                       throttle_duration_sec=2.0)
 
         # 每 5 个周期测一次电压；欠压立即停车并锁存，恢复后才允许再动
         self.tick += 1
@@ -330,17 +571,31 @@ class ChassisNode(Node):
                 mv = self.emm.voltage_mv()
             except Exception:
                 mv = 0
-            if mv and mv < self.min_mv:
+            if mv <= 0:
+                self.volt_fail += 1
+            else:
+                self.volt_fail = 0
+            # 读到 0（掉线/读失败）连续 3 次也算故障，不能当作"电压正常"
+            cond_low = (0 < mv < self.min_mv) or (mv <= 0 and self.volt_fail >= 3)
+            if cond_low:
+                self.volt_low_cnt = getattr(self, 'volt_low_cnt', 0) + 1
+            else:
+                self.volt_low_cnt = 0
+            if cond_low and self.volt_low_cnt >= int(self.get_parameter('volt_low_count').value):
                 if not self.low_voltage:
                     self.get_logger().error(
-                        '欠压 %d mV < %d mV → 停车（检查驱动板供电，别走升压模块）'
-                        % (mv, self.min_mv))
+                        '欠压/读数异常 %d mV（阈值 %d mV）→ 停车'
+                        '（检查驱动板供电，别走升压模块）' % (mv, self.min_mv))
                 self.low_voltage = True
+                if self.rot_active:
+                    self._finish_rot('low_voltage')
                 self.target = [0.0, 0.0, 0.0, 0.0]
                 self.current = [0.0, 0.0, 0.0, 0.0]
-            elif self.low_voltage:
+            elif self.low_voltage and mv >= self.min_mv:
                 self.low_voltage = False
                 self.get_logger().info('电压恢复 %d mV，可继续驱动' % mv)
+            if mv > 0:
+                self.pub_batt.publish(Int32(data=int(mv)))
 
         # ---- 直线航向保持：有前进/后退、没有转向指令时，用姿态传感器(陀螺仪)稳住直线 ----
         straight_ok = (self.straight_kp > 0 and abs(self.cmd_wz) < 0.05
@@ -417,6 +672,10 @@ class ChassisNode(Node):
             self.last_t = now
             return
 
+        dt = (now - self.last_t).nanoseconds * 1e-9
+        if not (0.0 < dt < 0.5):
+            dt = 1.0 / self.rate_hz
+
         d = [(enc[i] - self.last_enc[i]) for i in range(4)]
         self.last_enc = enc
 
@@ -438,13 +697,10 @@ class ChassisNode(Node):
         imu_fresh = (self.use_imu and self.imu is not None
                      and (time.time() - self.imu_ok_t) < 0.3)
         if imu_fresh:
-            dt = (now - self.last_t).nanoseconds * 1e-9
-            if not (0.0 < dt < 0.5):
-                dt = 1.0 / 25.0
             gyro_th = self.th + self.imu_wz * dt
             err = math.atan2(math.sin(enc_th - gyro_th), math.cos(enc_th - gyro_th))
-            if abs(self.imu_wz) > 0.15:
-                # 正在转弯：编码器打滑严重，完全信任陀螺仪
+            if abs(self.imu_wz) > 0.15 or self.rot_active:
+                # 正在转弯/原地转角度：编码器打滑严重，完全信任陀螺仪
                 self.th = gyro_th
             else:
                 # 静止/直行：缓慢向编码器修正，抑制陀螺仪零偏漂移
@@ -465,7 +721,15 @@ class ChassisNode(Node):
         odom.pose.pose.position.y = self.y
         odom.pose.pose.orientation.z = qz
         odom.pose.pose.orientation.w = qw
-        odom.twist.twist.linear.x = ds * float(self.get_parameter('publish_rate').value)
+        odom.twist.twist.linear.x = ds / dt
+        odom.twist.twist.angular.z = dth / dt
+        for cov in (odom.pose.covariance, odom.twist.covariance):
+            cov[0] = 0.02        # x
+            cov[7] = 0.02        # y
+            cov[14] = 1e3        # z 未观测
+            cov[21] = 1e3        # roll 未观测
+            cov[28] = 1e3        # pitch 未观测
+            cov[35] = 0.05       # yaw
         self.pub_odom.publish(odom)
 
         tf = TransformStamped()
@@ -479,6 +743,7 @@ class ChassisNode(Node):
         self.tf_br.sendTransform(tf)
 
     def destroy_node(self):
+        self._imu_stop.set()
         if self.emm is not None:
             try:
                 self.emm.set_speeds(0, 0, 0, 0)

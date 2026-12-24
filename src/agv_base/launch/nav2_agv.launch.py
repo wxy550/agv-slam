@@ -37,17 +37,18 @@ def generate_launch_description():
             name='chassis_node',
             output='screen',
             parameters=[{
-                'i2c_bus': 1, 'i2c_addr': 0x34,
+                'i2c_bus': 5, 'i2c_addr': 0x34,
                 'wheel_radius': 0.034, 'track_width': 0.130,
-                'ticks_per_rev': 2112.0,
+                'ticks_per_rev': 600.0,
                 'wheel_signs': [1, -1, -1, 1],
                 'left_ch': [0, 1], 'right_ch': [2, 3],
-                'speed_per_ms': 86.0, 'max_speed_units': 23.0, 'min_unit': 4.0,
+                'speed_per_ms': 18.3, 'max_speed_units': 23.0, 'min_unit': 0.8,
                 'max_linear': 0.25, 'max_angular': 1.6,
                 'left_gain': 1.0, 'right_gain': 0.97,
                 'min_voltage_mv': 6800,
                 'publish_rate': 25.0,
                 'turn_boost': 0.0,
+                'rotate_kp': 8.0, 'rotate_max_rate': 1.6,
             }],
         ),
         # ---------- 网页控制（导航模式：不发布 /cmd_vel，只做导航目标） ----------
@@ -60,23 +61,40 @@ def generate_launch_description():
                          'turn_rate': 0.8, 'spin_rate': 1.4,
                          'drive_enabled': False}],
         ),
+        # ---------- 雷达安装偏角：base_link→laser 静态 TF ----------
+        Node(
+            package='tf2_ros',
+            executable='static_transform_publisher',
+            name='base_to_laser',
+            arguments=['0', '0', '0', '-2.407', '0', '0', 'base_link', 'laser'],
+            output='screen',
+        ),
         # ---------- 雷达（原始扫描 → AMCL / 代价地图） ----------
         Node(
             package='agv_base',
             executable='n10_lidar',
             name='n10_lidar',
             output='screen',
-            parameters=[{'port': '/dev/wheeltec_lidar', 'frame_id': 'base_link',
+            parameters=[{'port': '/dev/wheeltec_lidar', 'frame_id': 'laser',
                           'topic': '/scan_raw'}],
         ),
-        # ---------- 扫描预处理（建图时的去畸变 + ICP 对齐，导航模式保留） ----------
+        # ---------- 扫描预处理（去畸变 + 相关扫描匹配，导航模式定位） ----------
         Node(
             package='agv_base',
             executable='scan_align',
             name='scan_align',
             output='screen',
-            parameters=[{'max_points': 80, 'iters': 4, 'max_corr': 0.30, 'max_rot': 0.30,
-                          'use_icp': True}],
+            parameters=[{
+                'search_translation': 0.15, 'search_rotation': 0.15,
+                'coarse_translation_step': 0.05, 'coarse_rotation_step': 0.03,
+                'fine_translation_step': 0.01, 'fine_rotation_step': 0.01,
+                'likelihood_sigma': 0.15, 'minimum_score': 0.55,
+                'minimum_valid_fraction': 0.45, 'prior_weight': 0.025,
+                'correction_gain': 0.55, 'minimum_points': 20, 'maximum_points': 150,
+                'use_match': True, 'process_hz': 0.0,
+                'publish_map_to_odom': True, 'auto_reloc_idle_s': 1.5, 'auto_reloc_interval_s': 5.0, 'lidar_yaw': -2.407,
+                'initial_x': 0.854, 'initial_y': -0.679, 'initial_yaw': 1.805,
+            }],
         ),
         # ---------- 导航目标桥（/goal_pose → navigate_to_pose） ----------
         Node(
@@ -84,22 +102,7 @@ def generate_launch_description():
             executable='nav_goal',
             name='nav_goal',
             output='screen',
-        ),
-        # ---------- Foxglove（导航模式自带；/map 不强制 volatile，这样能收到 map_server 的 latched map） ----------
-        Node(
-            package='foxglove_bridge',
-            executable='foxglove_bridge',
-            name='foxglove_bridge',
-            output='screen',
-            parameters=[{
-                'port': 8765,
-                'address': '0.0.0.0',
-                'topic_whitelist': [
-                    '^/(map|map_metadata|scan|scan_raw|tf|tf_static|odom|cmd_vel|plan|amcl_pose|particle_cloud|initialpose|goal_pose|nav_status|local_costmap/costmap|local_costmap/costmap_raw|local_costmap/published_footprint|global_costmap/costmap|global_costmap/costmap_raw|global_costmap/published_footprint)$'
-                ],
-                'sysinfo': False,
-                'send_buffer_limit': 20000000,
-            }],
+            parameters=[{'align_retries': 1, 'prealign_threshold_deg': 90.0, 'prealign_margin_deg': 20.0}],
         ),
         # ---------- Nav2（map_server + AMCL + 规划 + 控制 + 恢复行为） ----------
         IncludeLaunchDescription(
